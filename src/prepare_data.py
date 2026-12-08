@@ -21,6 +21,8 @@ from config import (
     VAL_DIR,
     TEST_DIR,
     CLASS_NAMES,
+    BASE_CLASS_NAMES,
+    EXTRA_DATA_DIR,
     TEST_SPLIT_FROM_VALID,
     SEED,
 )
@@ -40,7 +42,7 @@ def copy_train_set():
     print("Copying training set...")
     reset_dir(TRAIN_DIR)
 
-    for class_name in CLASS_NAMES:
+    for class_name in BASE_CLASS_NAMES:
         src_class_dir = os.path.join(RAW_TRAIN_DIR, class_name)
         dst_class_dir = os.path.join(TRAIN_DIR, class_name)
 
@@ -70,7 +72,7 @@ def split_valid_into_val_and_test():
     reset_dir(VAL_DIR)
     reset_dir(TEST_DIR)
 
-    for class_name in CLASS_NAMES:
+    for class_name in BASE_CLASS_NAMES:
         src_class_dir = os.path.join(RAW_VALID_DIR, class_name)
 
         if not os.path.isdir(src_class_dir):
@@ -106,6 +108,48 @@ def split_valid_into_val_and_test():
     print("Validation/test split complete.\n")
 
 
+def merge_extra_datasets():
+    """
+    Copy data/extra/{train,val,test}/<class>/ (made by import_datasets.py) into
+    data/processed. Extra images for an existing class are added to its folder.
+    """
+    if not os.path.isdir(EXTRA_DATA_DIR):
+        print("No data/extra folder found - using only the original dataset.\n")
+        return
+
+    print("Merging extra datasets...")
+    for split, dst_root in (("train", TRAIN_DIR), ("val", VAL_DIR), ("test", TEST_DIR)):
+        split_dir = os.path.join(EXTRA_DATA_DIR, split)
+        if not os.path.isdir(split_dir):
+            continue
+        for class_name in sorted(os.listdir(split_dir)):
+            if class_name not in CLASS_NAMES:
+                print(f"  [WARNING] {class_name} is not in CLASS_NAMES (config.py) - skipped")
+                continue
+            src_class_dir = os.path.join(split_dir, class_name)
+            dst_class_dir = os.path.join(dst_root, class_name)
+            os.makedirs(dst_class_dir, exist_ok=True)
+            images = os.listdir(src_class_dir)
+            for img_name in images:
+                shutil.copy2(
+                    os.path.join(src_class_dir, img_name),
+                    os.path.join(dst_class_dir, img_name),
+                )
+            print(f"  {split:5s} {class_name}: +{len(images)}")
+    print("Extra datasets merged.\n")
+
+
+def check_every_class_has_images():
+    """Fail early if a class in CLASS_NAMES ended up with no training images."""
+    empty = [
+        name for name in CLASS_NAMES
+        if not os.path.isdir(os.path.join(TRAIN_DIR, name))
+        or not os.listdir(os.path.join(TRAIN_DIR, name))
+    ]
+    if empty:
+        raise SystemExit(f"These classes have no training images: {empty}")
+
+
 def print_summary():
     """Print a quick image-count summary for train/val/test."""
     def count_images(base_dir):
@@ -129,5 +173,7 @@ if __name__ == "__main__":
     print(f"Found {len(CLASS_NAMES)} classes.\n")
     copy_train_set()
     split_valid_into_val_and_test()
+    merge_extra_datasets()
+    check_every_class_has_images()
     print_summary()
     print("\nDone. Processed data is ready in data/processed/")
