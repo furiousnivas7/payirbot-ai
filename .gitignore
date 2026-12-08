@@ -12,3 +12,20 @@ __pycache__/
 .venv/
 !/results/class_metrics.json
 !/results/metrics_report.txt
+
+# Local tool/runtime directories and files
+.keras/
+.mplconfig/
+.tmp/
+.wheelenv/
+wheelhouse/
+*.log
+*.pid
+.DS_Store
+.ipynb_checkpoints/
+.vscode/
+.idea/
+
+# Local model backups and training experiments (large binaries)
+/models_backup_*/
+/models_experiment_*/

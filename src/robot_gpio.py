@@ -10,7 +10,7 @@ This file uses BCM (Broadcom) GPIO numbers: "GPIO17" is BCM 17. That is NOT
 physical pin 17. Physical pin = position on the 40-pin header.
 
     Function        BCM GPIO   Physical pin   Signal
-    FORWARD         17         11             100 ms pulse
+    FORWARD         6          31             100 ms pulse
     REVERSE         27         13             100 ms pulse
     STOP            22         15             100 ms pulse
     SERVO CW        23         16             HIGH while active
@@ -18,7 +18,14 @@ physical pin 17. Physical pin = position on the 40-pin header.
     SERVO 90        25         22             100 ms pulse
     GND             -          6              common ground with ESP32
 
-ESP32 side of each wire: FORWARD->GPIO4, REVERSE->GPIO5, STOP->GPIO13,
+INPUT (ESP32 -> Pi), used for automatic scanning:
+    PLANT DETECTED  17         11             ESP32 raises HIGH when it has
+                                              found a plant (e.g. ultrasonic)
+                                              and stopped. The Pi reacts to the
+                                              rising edge, so a short pulse
+                                              (>= 50 ms) is enough. 3.3 V only.
+
+ESP32 side of each wire: FORWARD->GPIO4 (moved to Pi pin 31), REVERSE->GPIO5, STOP->GPIO13,
 SERVO CW->GPIO14, SERVO CCW->GPIO16, SERVO 90->GPIO17.
 
 Use from another program (functions, no keyboard, no object to manage):
@@ -42,15 +49,16 @@ import sys
 import threading
 import time
 
-from gpiozero import OutputDevice
+from gpiozero import DigitalInputDevice, OutputDevice
 
 # ── BCM pin numbers ──
-FORWARD_PIN = 17
+FORWARD_PIN = 6
 REVERSE_PIN = 27
 STOP_PIN = 22
 SERVO_CW_PIN = 23
 SERVO_CCW_PIN = 24
 SERVO_90_PIN = 25
+PLANT_DETECTED_PIN = 17  # input from the ESP32 (physical pin 11)
 
 PULSE_DURATION = 0.100   # seconds
 
@@ -64,6 +72,10 @@ class RobotGPIO:
         self.servo_cw_pin = OutputDevice(SERVO_CW_PIN, initial_value=False)
         self.servo_ccw_pin = OutputDevice(SERVO_CCW_PIN, initial_value=False)
         self.servo_90_pin = OutputDevice(SERVO_90_PIN, initial_value=False)
+        # Input: pulled LOW by the Pi, so an unplugged wire reads "no plant"
+        self.plant_pin = DigitalInputDevice(PLANT_DETECTED_PIN, pull_up=False)
+        self._plant_event = threading.Event()
+        self.plant_pin.when_activated = self._plant_event.set
         self._closed = False
         atexit.register(self.close)
 
@@ -94,6 +106,19 @@ class RobotGPIO:
                 time.sleep(PULSE_DURATION)
             finally:
                 pin.off()
+
+    # ── plant-detected input (ESP32 -> Pi) ──
+
+    def clear_plant_signal(self):
+        """Forget any plant signal received earlier."""
+        self._plant_event.clear()
+
+    def wait_for_plant(self, timeout=0.5):
+        """True if the ESP32 signalled a plant within `timeout` seconds."""
+        if self._plant_event.wait(timeout):
+            self._plant_event.clear()
+            return True
+        return False
 
     # ── motor commands (pulses) ──
 
@@ -153,7 +178,7 @@ class RobotGPIO:
                 except Exception:
                     pass
             self._closed = True
-            for pin in self._all_pins():
+            for pin in self._all_pins() + (self.plant_pin,):
                 try:
                     pin.close()
                 except Exception:
@@ -183,7 +208,7 @@ def _get_robot():
 
 
 def send_forward():
-    """100 ms pulse on GPIO17 -> ESP32 switches to FORWARD."""
+    """100 ms pulse on GPIO6 -> ESP32 switches to FORWARD."""
     _get_robot().forward()
 
 

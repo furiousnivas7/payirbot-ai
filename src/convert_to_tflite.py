@@ -1,7 +1,7 @@
 """
 PayirBot 2.0 - TensorFlow Lite Conversion
 Converts the trained Keras model (models/final_model.h5) into a
-quantized TensorFlow Lite model suitable for the Raspberry Pi Zero 2W.
+quantized TensorFlow Lite model suitable for the Raspberry Pi 5.
 
 Also runs a quick sanity check comparing the original Keras model's
 accuracy against the converted TFLite model's accuracy on a sample
@@ -122,8 +122,8 @@ def evaluate_tflite_vs_keras(keras_model, num_samples=300):
     print(f"Avg TFLite inference:    {avg_tflite_time_ms:.2f} ms/image (on this Mac, not the Pi)")
     print("=" * 50)
     print(
-        "\nNote: inference time on the Raspberry Pi Zero 2W will be slower "
-        "than on this Mac - test this once deployed to confirm it meets "
+        "\nNote: inference time on the Raspberry Pi 5 will differ "
+        "from this Mac - test this once deployed to confirm it meets "
         "your target inspection pace."
     )
 

@@ -27,6 +27,9 @@ RAW_VALID_DIR = os.path.join(RAW_DATA_DIR, "valid")   # this becomes our source 
 
 # Processed dataset location (what prepare_data.py will create)
 PROCESSED_DATA_DIR = os.path.join(PROJECT_ROOT, "data", "processed")
+
+# Extra datasets converted by import_datasets.py (split into train/val/test)
+EXTRA_DATA_DIR = os.path.join(PROJECT_ROOT, "data", "extra")
 TRAIN_DIR = os.path.join(PROCESSED_DATA_DIR, "train")
 VAL_DIR = os.path.join(PROCESSED_DATA_DIR, "val")
 TEST_DIR = os.path.join(PROCESSED_DATA_DIR, "test")
@@ -60,10 +63,10 @@ TEST_SPLIT_FROM_VALID = 0.5   # 50% of "valid" -> val set, 50% -> held-out test 
 
 
 # ─────────────────────────────────────────────
-# CLASS NAMES (38 classes, matches folder names exactly)
+# CLASS NAMES (matches folder names exactly)
 # ─────────────────────────────────────────────
 
-CLASS_NAMES = [
+BASE_CLASS_NAMES = [
     "Apple___Apple_scab",
     "Apple___Black_rot",
     "Apple___Cedar_apple_rust",
@@ -104,6 +107,25 @@ CLASS_NAMES = [
     "Tomato___healthy",
 ]
 
+# Classes added from extra datasets (see import_datasets.py)
+EXTRA_CLASS_NAMES = [
+    "Rice___Bacterial_leaf_blight",
+    "Rice___Brown_spot",
+    "Rice___healthy",
+    "Rice___Leaf_blast",
+    "Rice___Leaf_scald",
+    "Rice___Narrow_brown_spot",
+    "Sugarcane___Mosaic",
+    "Sugarcane___Red_rot",
+    "Sugarcane___Rust",
+    "Sugarcane___Yellow_leaf",
+    "Sugarcane___healthy",
+]
+
+# Keras orders classes by sorted folder name, and the dashboard maps the model's
+# output index to this list, so it MUST stay sorted.
+CLASS_NAMES = sorted(BASE_CLASS_NAMES + EXTRA_CLASS_NAMES)
+
 NUM_CLASSES = len(CLASS_NAMES)
 
 
@@ -121,3 +143,12 @@ STAGE2_LEARNING_RATE = 1e-5
 FINE_TUNE_AT_LAYER = 100   # unfreeze layers from this index onward
 
 DROPOUT_RATE = 0.3
+
+# Share of every training batch drawn from PlantDoc field photos (~7% of
+# train/ when left at 0 = natural mix). Opt-in: 0.25 was tried on 2026-12-08
+# and did not improve PlantDoc test accuracy (see train.py --realworld-fraction).
+REALWORLD_SAMPLE_FRACTION = 0.0
+
+# Softens one-hot targets; PlantDoc labels are noisy and this also curbs
+# over-confident predictions on lab-style images.
+LABEL_SMOOTHING = 0.1

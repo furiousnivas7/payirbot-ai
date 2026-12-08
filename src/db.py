@@ -89,3 +89,18 @@ def get_summary_stats():
     conn.close()
     diseased = total - healthy
     return total, healthy, diseased
+
+
+def get_disease_inspections():
+    """Returns only the diseased (not healthy) inspections, most recent first."""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT plant_number, disease, confidence, image_path, timestamp
+        FROM inspections
+        WHERE disease NOT LIKE '%healthy%'
+        ORDER BY id DESC
+    """)
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
