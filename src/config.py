@@ -143,3 +143,12 @@ STAGE2_LEARNING_RATE = 1e-5
 FINE_TUNE_AT_LAYER = 100   # unfreeze layers from this index onward
 
 DROPOUT_RATE = 0.3
+
+# Share of every training batch drawn from PlantDoc field photos (~7% of
+# train/ when left at 0 = natural mix). Opt-in: 0.25 was tried on 2026-12-08
+# and did not improve PlantDoc test accuracy (see train.py --realworld-fraction).
+REALWORLD_SAMPLE_FRACTION = 0.0
+
+# Softens one-hot targets; PlantDoc labels are noisy and this also curbs
+# over-confident predictions on lab-style images.
+LABEL_SMOOTHING = 0.1

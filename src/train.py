@@ -50,26 +50,58 @@ from config import (
     CHECKPOINTS_DIR,
     FINAL_MODEL_PATH,
     RESULTS_DIR,
+    TRAIN_DIR,
+    LABEL_SMOOTHING,
+    REALWORLD_SAMPLE_FRACTION,
 )
-from data_loader import get_datasets
+from class_balance import compute_class_weights
+from data_loader import get_datasets, get_training_datasets, get_realworld_test_dataset
 from build_model import build_model, set_fine_tune_layers
 
 
-def get_callbacks(checkpoint_name):
+class RealWorldAccuracy(tf.keras.callbacks.Callback):
+    """
+    Adds `val_real_accuracy` (PlantDoc crops of val/ only) to the epoch logs.
+    Must come before ModelCheckpoint/EarlyStopping in the callback list so they
+    can monitor it.
+    """
+
+    def __init__(self, dataset):
+        super().__init__()
+        self.dataset = dataset
+
+    def on_epoch_end(self, epoch, logs=None):
+        _, accuracy = self.model.evaluate(self.dataset, verbose=0)
+        if logs is not None:
+            logs["val_real_accuracy"] = accuracy
+        print(f"  val_real_accuracy (PlantDoc field photos): {accuracy:.4f}")
+
+
+def get_callbacks(checkpoint_name, val_realworld_ds):
     """Checkpointing + early stopping, reused for both training stages."""
     os.makedirs(CHECKPOINTS_DIR, exist_ok=True)
     checkpoint_path = os.path.join(CHECKPOINTS_DIR, checkpoint_name)
 
-    return [
+    # Pick the model that does best on field photos when we have them: overall
+    # val accuracy is ~90% lab images and hides real-world regressions.
+    monitor = "val_accuracy"
+    callbacks = []
+    if val_realworld_ds is not None:
+        callbacks.append(RealWorldAccuracy(val_realworld_ds))
+        monitor = "val_real_accuracy"
+
+    return callbacks + [
         tf.keras.callbacks.ModelCheckpoint(
             checkpoint_path,
-            monitor="val_accuracy",
+            monitor=monitor,
+            mode="max",
             save_best_only=True,
             save_weights_only=False,
             verbose=1,
         ),
         tf.keras.callbacks.EarlyStopping(
-            monitor="val_accuracy",
+            monitor=monitor,
+            mode="max",
             patience=4,
             restore_best_weights=True,
             verbose=1,
@@ -99,6 +131,8 @@ def plot_history(history_dict):
 
     axes[0].plot(history_dict["accuracy"], label="Train Accuracy")
     axes[0].plot(history_dict["val_accuracy"], label="Val Accuracy")
+    if "val_real_accuracy" in history_dict:
+        axes[0].plot(history_dict["val_real_accuracy"], label="Val Accuracy (field photos)")
     axes[0].set_title("Accuracy over Epochs")
     axes[0].set_xlabel("Epoch")
     axes[0].set_ylabel("Accuracy")
@@ -146,13 +180,45 @@ def parse_args():
         action="store_true",
         help="Skip stage 2 fine-tuning",
     )
+    parser.add_argument(
+        "--realworld-fraction",
+        type=float,
+        default=REALWORLD_SAMPLE_FRACTION,
+        help="Share of each training batch drawn from PlantDoc field photos (0 = natural mix)",
+    )
+    parser.add_argument(
+        "--steps-per-epoch",
+        type=int,
+        default=None,
+        help="Override batches per epoch (for quick smoke tests)",
+    )
+    parser.add_argument(
+        "--validation-steps",
+        type=int,
+        default=None,
+        help="Limit validation batches per epoch (for quick smoke tests)",
+    )
     return parser.parse_args()
 
 
 def main(args):
     print("Loading datasets...")
-    train_ds, val_ds, test_ds, class_names = get_datasets()
-    print(f"Loaded {len(class_names)} classes.\n")
+    train_ds, steps_per_epoch, val_ds, val_realworld_ds, class_names = get_training_datasets(
+        args.realworld_fraction
+    )
+    _, _, test_ds, _ = get_datasets()
+    if args.steps_per_epoch:
+        steps_per_epoch = args.steps_per_epoch
+    print(f"Loaded {len(class_names)} classes, {steps_per_epoch} steps per epoch.\n")
+
+    loss = tf.keras.losses.CategoricalCrossentropy(label_smoothing=LABEL_SMOOTHING)
+    fit_kwargs = dict(
+        steps_per_epoch=steps_per_epoch,
+        validation_steps=args.validation_steps,
+    )
+
+    # Small classes (e.g. rice, sugarcane) count more so they are not ignored
+    class_weights = compute_class_weights(TRAIN_DIR, class_names)
 
     print("Building model...")
     model, base_model = build_model()
@@ -164,7 +230,7 @@ def main(args):
 
     model.compile(
         optimizer=tf.keras.optimizers.Adam(learning_rate=STAGE1_LEARNING_RATE),
-        loss="categorical_crossentropy",
+        loss=loss,
         metrics=["accuracy"],
     )
 
@@ -172,7 +238,9 @@ def main(args):
         train_ds,
         validation_data=val_ds,
         epochs=args.stage1_epochs,
-        callbacks=get_callbacks("stage1_best.h5"),
+        callbacks=get_callbacks("stage1_best.h5", val_realworld_ds),
+        class_weight=class_weights,
+        **fit_kwargs,
     )
 
     # ── Stage 2: unfreeze top layers, fine-tune at low LR ──
@@ -185,7 +253,7 @@ def main(args):
 
         model.compile(
             optimizer=tf.keras.optimizers.Adam(learning_rate=STAGE2_LEARNING_RATE),
-            loss="categorical_crossentropy",
+            loss=loss,
             metrics=["accuracy"],
         )
 
@@ -193,7 +261,9 @@ def main(args):
             train_ds,
             validation_data=val_ds,
             epochs=args.stage2_epochs,
-            callbacks=get_callbacks("stage2_best.h5"),
+            callbacks=get_callbacks("stage2_best.h5", val_realworld_ds),
+            class_weight=class_weights,
+            **fit_kwargs,
         )
 
         merged_history = merge_histories(history_stage1, history_stage2)
@@ -213,6 +283,11 @@ def main(args):
     test_loss, test_acc = model.evaluate(test_ds)
     print(f"Test accuracy: {test_acc:.4f}")
     print(f"Test loss: {test_loss:.4f}")
+
+    realworld_test_ds = get_realworld_test_dataset()
+    if realworld_test_ds is not None:
+        _, real_acc = model.evaluate(realworld_test_ds, verbose=0)
+        print(f"Test accuracy on PlantDoc field photos: {real_acc:.4f}")
     print("\nFor detailed metrics (precision/recall/F1/confusion matrix), run: python src/evaluate.py")
 
 
