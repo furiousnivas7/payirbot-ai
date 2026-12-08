@@ -7,7 +7,7 @@ help:
 	@echo "  make install-direct   # install dependencies without proxy settings"
 	@echo "  make install-proxy    # install dependencies through a proxy"
 	@echo "  make wheelhouse       # build wheelhouse for offline installation"
-	@echo "  make test             # validate repository imports and syntax"
+	@echo "  make test             # compile all source files and run unit tests"
 	@echo "  make clean            # remove generated environment and caches"
 
 venv:
@@ -40,7 +40,7 @@ wheelhouse:
 	. .wheelenv/bin/activate && python -m pip wheel -r requirements.txt -w wheelhouse
 
 test: venv
-	. .venv/bin/activate && python -m py_compile src/config.py src/data_loader.py src/evaluate.py src/train.py src/prepare_data.py src/convert_to_tflite.py src/dashboard.py
+	. .venv/bin/activate && python -m py_compile src/*.py && python -m unittest discover -s tests
 
 clean:
 	rm -rf .venv .wheelenv wheelhouse __pycache__

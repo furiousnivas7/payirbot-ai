@@ -1,6 +1,6 @@
-# Contributing to PayirBot Training
+# Contributing to PayirBot
 
-Thank you for contributing to PayirBot Training! This repository is focused on creating a clear, reproducible workflow for plant disease classification and model deployment.
+Thank you for contributing to PayirBot! This repository is focused on creating a clear, reproducible workflow for plant disease classification and model deployment.
 
 ## Getting started
 
