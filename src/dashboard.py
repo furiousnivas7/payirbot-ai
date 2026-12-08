@@ -40,6 +40,7 @@ try:
 except Exception:   # gpiozero missing (e.g. on a Mac)
     RobotGPIO = None
 
+from auto_scan import AutoScanner, INFER_LOCK, SCAN_LOCK
 from inspection import make_command_sender, record_inspection, scan_plant
 from config import (
     TFLITE_MODEL_PATH,
@@ -52,7 +53,7 @@ from db import (
     init_db,
     get_next_plant_number,
     save_inspection,
-    get_all_inspections,
+    get_disease_inspections,
     get_summary_stats,
     IMAGES_DIR,
 )
@@ -88,11 +89,22 @@ if Interpreter is None:
 # ============================================================
 
 @st.cache_resource
-def load_interpreter():
-    """Load the TensorFlow Lite model once and cache it."""
-    interpreter = Interpreter(model_path=TFLITE_MODEL_PATH)
+def _load_interpreter(path, modified_time):
+    """
+    Build the interpreter from the file's bytes, not from the path: TFLite
+    memory-maps a model_path, so replacing the file (new training run) under a
+    running dashboard corrupted the old interpreter. `modified_time` is part of
+    the cache key, so a replaced model is reloaded automatically.
+    """
+    with open(path, "rb") as f:
+        interpreter = Interpreter(model_content=f.read())
     interpreter.allocate_tensors()
     return interpreter
+
+
+def load_interpreter():
+    """The cached TensorFlow Lite model (reloaded if the file changes)."""
+    return _load_interpreter(TFLITE_MODEL_PATH, os.path.getmtime(TFLITE_MODEL_PATH))
 
 
 @st.cache_resource
@@ -199,7 +211,16 @@ def predict(interpreter, image: Image.Image):
     input_details = interpreter.get_input_details()[0]
     output_details = interpreter.get_output_details()[0]
 
-    img = np.array(image.convert("RGB").resize(IMG_SIZE), dtype=np.float32)
+    model_classes = int(output_details["shape"][-1])
+    if model_classes != len(CLASS_NAMES):
+        raise RuntimeError(
+            f"The model has {model_classes} outputs but config.py lists "
+            f"{len(CLASS_NAMES)} classes. Retrain / convert the model, or use the "
+            "matching config.py - otherwise the disease names would be wrong."
+        )
+
+    # Bilinear resize, like training (Keras); Pillow's default (bicubic) cost ~1 point
+    img = np.array(image.convert("RGB").resize(IMG_SIZE, Image.BILINEAR), dtype=np.float32)
     img = img / 127.5 - 1.0
 
     # Quantized-input models expect integers
@@ -209,9 +230,10 @@ def predict(interpreter, image: Image.Image):
         img = np.clip(np.round(img / scale + zero_point), info.min, info.max)
         img = img.astype(input_details["dtype"])
 
-    interpreter.set_tensor(input_details["index"], np.expand_dims(img, axis=0))
-    interpreter.invoke()
-    output = interpreter.get_tensor(output_details["index"])[0]
+    with INFER_LOCK:   # the auto-scan thread may use the interpreter too
+        interpreter.set_tensor(input_details["index"], np.expand_dims(img, axis=0))
+        interpreter.invoke()
+        output = interpreter.get_tensor(output_details["index"])[0]
 
     if output_details["dtype"] != np.float32:
         scale, zero_point = output_details["quantization"]
@@ -242,6 +264,12 @@ def run_inspection(image: Image.Image):
 
     label, confidence = result.label, result.confidence
 
+    if result.rejected_reason:
+        st.error("### 📷 Photo not usable")
+        st.write(result.rejected_reason)
+        st.caption("The model was not run and nothing was saved.")
+        return False
+
     if not result.accepted:
         st.warning("### ⚠️ Uncertain result")
         st.metric("Model confidence", f"{confidence * 100:.1f}%")
@@ -257,10 +285,19 @@ def run_inspection(image: Image.Image):
 
     st.success("Inspection complete!")
 
+    crop, _, disease = label.partition("___")
+    crop = crop.replace("_", " ")
+
     if is_healthy:
-        st.markdown(f"### ✅ Plant {plant_number}: **{disease_name}**")
+        # Healthy plant: only counted. Nothing else is shown or listed.
+        st.success(f"✅ Plant {plant_number}: {crop} is healthy (counted, not listed)")
+        return True
     else:
-        st.markdown(f"### ⚠️ Plant {plant_number}: **{disease_name}**")
+        # Diseased plant: show the disease and the treatment status
+        st.error(f"### ⚠️ Plant {plant_number}: Disease detected")
+        d1, d2 = st.columns(2)
+        d1.metric("Crop", crop)
+        d2.metric("Disease", disease.replace("_", " "))
         st.warning("Status: Needs Treatment")
 
     st.metric("Confidence", f"{confidence * 100:.1f}%")
@@ -305,7 +342,11 @@ if get_robot() is not None:
     status1.success("🟢 Robot GPIO ready")
 else:
     status1.warning("🟡 Robot GPIO unavailable")
-status2.success("🟢 TFLite model ready")
+_model_outputs = int(load_interpreter().get_output_details()[0]["shape"][-1])
+if _model_outputs == len(CLASS_NAMES):
+    status2.success(f"🟢 TFLite model ready ({_model_outputs} classes)")
+else:
+    status2.error(f"🔴 Model has {_model_outputs} classes, config has {len(CLASS_NAMES)}")
 if cv2 is not None:
     status3.success("🟢 Camera library ready")
 else:
@@ -315,45 +356,156 @@ st.divider()
 
 
 # ============================================================
+# AUTO-SCAN (ESP32 plant signal -> scan)
+# ============================================================
+
+@st.cache_resource
+def get_auto_scanner():
+    """Background scanner; needs the Pi GPIO. None on a development machine."""
+    robot = get_robot()
+    if robot is None:
+        return None
+
+    interpreter = load_interpreter()   # load in the main thread, not the scan thread
+
+    latest = {}   # shared with the dashboard so it can show the last photo
+
+    def capture():
+        image = capture_from_camera()
+        latest["result"] = None
+        latest["photo"] = {"image": image, "time": time.strftime("%H:%M:%S")}
+        return image
+
+    def inspect(image):
+        result = record_inspection(
+            image,
+            lambda img: predict(interpreter, img),
+            MIN_CONFIDENCE,
+            IMAGES_DIR,
+            get_next_plant_number,
+            save_inspection,
+        )
+        latest["result"] = {
+            "accepted": result.accepted,
+            "healthy": result.is_healthy,
+            "label": result.label,
+            "disease_name": result.disease_name,
+            "confidence": result.confidence,
+            "rejected_reason": result.rejected_reason,
+        }
+        if result.rejected_reason:
+            # Reported by scan_plant/AutoScanner, so the operator sees the cause
+            raise RuntimeError(result.rejected_reason)
+        return result.accepted
+
+    return AutoScanner(
+        wait_for_plant=robot.wait_for_plant,
+        send_command=send_esp32_command,
+        capture=capture,
+        inspect=inspect,
+        latest=latest,
+    )
+
+
+st.subheader("🔄 Auto-scan")
+
+scanner = get_auto_scanner()
+auto_on = False
+
+if scanner is None:
+    st.info("Auto-scan needs the Raspberry Pi GPIO, which is not available here.")
+else:
+    auto_on = st.checkbox(
+        "Enable auto-scan (scan every time the ESP32 signals a plant)", key="auto_scan"
+    )
+    if auto_on and not scanner.running:
+        get_robot().clear_plant_signal()
+        scanner.start()
+    elif not auto_on and scanner.running:
+        scanner.stop()
+
+    if auto_on:
+        if scanner.state == "scanning":
+            st.info(f"📷 {scanner.message}")
+        elif scanner.state in ("needs_attention", "error"):
+            st.error(f"⚠️ {scanner.message}")
+            if st.button("▶️ RESUME ROBOT", key="resume_after_attention"):
+                if send_esp32_command("RESUME"):
+                    scanner.acknowledge()
+                    st.rerun() if hasattr(st, "rerun") else st.experimental_rerun()
+                else:
+                    st.error("Robot GPIO unavailable")
+        else:
+            st.success(f"🟢 {scanner.message}")
+        st.caption("Healthy plants are only counted. Diseased plants appear below.")
+
+        photo = scanner.latest.get("photo")
+        if photo:
+            result = scanner.latest.get("result")
+            st.markdown("**📷 Last captured photo**")
+            photo_col, text_col = st.columns(2)
+            photo_col.image(photo["image"], caption=f"Captured at {photo['time']}")
+            if result is None:
+                text_col.info("Analyzing...")
+            else:
+                pct = f"{result['confidence'] * 100:.1f}%"
+                if result.get("rejected_reason"):
+                    text_col.error(f"📷 {result['rejected_reason']}")
+                elif not result["accepted"]:
+                    text_col.warning(f"Uncertain result ({pct}) - not saved")
+                elif result["healthy"]:
+                    crop = result["label"].split("___")[0].replace("_", " ")
+                    text_col.success(f"✅ {crop} is healthy ({pct})")
+                else:
+                    text_col.error(f"⚠️ {result['disease_name']} ({pct})")
+
+st.divider()
+
+
+# ============================================================
 # ROBOT CONTROL + SCAN
 # ============================================================
 
-st.subheader("🤖 Robot Control")
+with st.expander("🛠 Manual controls (testing / emergency)", expanded=not auto_on):
+    c_resume, c_stop, c_scan = st.columns(3)
 
-c_resume, c_stop, c_scan = st.columns(3)
+    if c_resume.button("▶️ RESUME ROBOT"):
+        if send_esp32_command("RESUME"):
+            st.success("Robot moving")
+        else:
+            st.error("Robot GPIO unavailable")
 
-if c_resume.button("▶️ RESUME ROBOT", use_container_width=True):
-    if send_esp32_command("RESUME"):
-        st.success("Robot moving")
-    else:
-        st.error("Robot GPIO unavailable")
+    if c_stop.button("⛔ STOP ROBOT"):
+        if send_esp32_command("STOP"):
+            st.warning("Robot stopped")
+        else:
+            st.error("Robot GPIO unavailable")
 
-if c_stop.button("⛔ STOP ROBOT", use_container_width=True):
-    if send_esp32_command("STOP"):
-        st.warning("Robot stopped")
-    else:
-        st.error("Robot GPIO unavailable")
+    if c_scan.button(
+        "📷 SCAN PLANT", type="primary", disabled=auto_on
+    ):
+        def show_and_inspect(captured):
+            st.image(captured, caption="Captured plant image")
+            return run_inspection(captured)
 
-if c_scan.button("📷 SCAN PLANT", type="primary", use_container_width=True):
-    def show_and_inspect(captured):
-        st.image(captured, caption="Captured plant image")
-        return run_inspection(captured)
+        st.info("Stopping robot and capturing image...")
 
-    st.info("Stopping robot and capturing image...")
+        # Only moves on after a good result; otherwise the robot stays stopped so
+        # the operator can press SCAN PLANT again (or RESUME ROBOT to skip).
+        with SCAN_LOCK:
+            resumed = scan_plant(
+                send_esp32_command,
+                capture_from_camera,
+                show_and_inspect,
+                on_error=lambda e: st.error(f"Inspection failed: {e}"),
+                # On a development machine without GPIO there is nothing to stop
+                require_stop=RobotGPIO is not None,
+            )
 
-    # Only moves on after a good result; otherwise the robot stays stopped so
-    # the operator can press SCAN PLANT again (or RESUME ROBOT to skip).
-    resumed = scan_plant(
-        send_esp32_command,
-        capture_from_camera,
-        show_and_inspect,
-        on_error=lambda e: st.error(f"Inspection failed: {e}"),
-    )
-
-    if resumed:
-        st.info("Robot resumed.")
-    else:
-        st.warning("Robot stays STOPPED. Press SCAN PLANT to retake, or RESUME ROBOT to skip.")
+        if resumed:
+            st.info("Robot resumed.")
+        else:
+            st.warning("Robot stays STOPPED. Press SCAN PLANT to retake, or RESUME ROBOT to skip.")
 
 st.divider()
 
@@ -402,8 +554,8 @@ st.divider()
 total, healthy, diseased = get_summary_stats()
 
 col1, col2, col3 = st.columns(3)
-col1.metric("Total Inspections", total)
-col2.metric("Healthy", healthy)
+col1.metric("Plants scanned", total)
+col2.metric("Healthy (not listed)", healthy)
 col3.metric("Diseased", diseased)
 
 st.divider()
@@ -413,9 +565,9 @@ st.divider()
 # LATEST RESULT + HISTORY
 # ============================================================
 
-records = get_all_inspections()
+records = get_disease_inspections()
 
-st.subheader("Latest Result")
+st.subheader("Latest Diseased Plant")
 
 if records:
     plant_number, disease, confidence, image_path, timestamp = records[0]
@@ -426,14 +578,14 @@ if records:
             st.image(image_path)
     with info_col:
         st.write(f"**Plant {plant_number}**")
-        st.write(f"**Disease:** {disease}")
+        st.write(f"⚠️ **Disease:** {disease}")
         st.write(f"**Confidence:** {confidence * 100:.1f}%")
         st.write(f"**Time:** {timestamp}")
 else:
-    st.info("No inspections yet. Press SCAN PLANT to get started.")
+    st.info("No diseased plants found yet.")
 
 st.divider()
-st.subheader("Inspection History")
+st.subheader("Diseased Plant History")
 
 if records:
     for plant_number, disease, confidence, image_path, timestamp in records:
@@ -442,8 +594,17 @@ if records:
             if os.path.exists(image_path):
                 st.image(image_path, width=100)
         with c2:
-            st.write(f"**Plant {plant_number}** - {disease}")
+            st.write(f"⚠️ **Plant {plant_number}** - {disease}")
             st.write(f"Confidence: {confidence * 100:.1f}% | {timestamp}")
         st.divider()
 else:
-    st.info("No inspection history yet.")
+    st.info("No diseased plants in the history.")
+
+
+# ============================================================
+# AUTO-REFRESH while auto-scan is running
+# ============================================================
+
+if auto_on and scanner is not None and scanner.running:
+    time.sleep(3)
+    (getattr(st, "rerun", None) or st.experimental_rerun)()

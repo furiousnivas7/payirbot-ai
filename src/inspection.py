@@ -9,6 +9,29 @@ import os
 from dataclasses import dataclass
 from typing import Optional
 
+from PIL import ImageStat
+
+# Image-quality gate, on 0-255 grayscale. The model always answers with one of
+# its classes, even for a black frame (a covered lens, or a camera the OS has
+# not given permission to), and its confidence there is meaningless. Field
+# photos of real leaves sit far inside these limits (mean ~100-210, std 30+).
+MIN_BRIGHTNESS = 30      # mean below this -> too dark
+MAX_BRIGHTNESS = 235     # mean above this -> overexposed / washed out
+MIN_CONTRAST = 10        # std below this -> blank frame, no leaf detail
+
+
+def check_image_quality(image) -> Optional[str]:
+    """Return why `image` cannot be inspected, or None if it is usable."""
+    stat = ImageStat.Stat(image.convert("L"))
+    mean, std = stat.mean[0], stat.stddev[0]
+    if mean < MIN_BRIGHTNESS:
+        return f"Image too dark (brightness {mean:.0f}/255) - check the light and that the lens is uncovered."
+    if mean > MAX_BRIGHTNESS:
+        return f"Image overexposed (brightness {mean:.0f}/255) - avoid direct glare."
+    if std < MIN_CONTRAST:
+        return "Image is blank (no detail) - check the camera is pointing at a leaf."
+    return None
+
 
 def format_disease_name(raw_label: str) -> str:
     """Tomato___Early_blight -> Tomato - Early blight"""
@@ -27,6 +50,8 @@ class InspectionResult:
     disease_name: Optional[str] = None
     is_healthy: bool = False
     plant_number: Optional[int] = None
+    # Set when the photo itself was unusable; the model was not run.
+    rejected_reason: Optional[str] = None
 
 
 def record_inspection(
@@ -41,7 +66,14 @@ def record_inspection(
     Run the model on `image`. If confidence >= min_confidence, save the image
     and a database record and return an accepted result; otherwise save
     nothing and return accepted=False.
+
+    An unusable photo (too dark, overexposed, blank) is rejected before the
+    model runs: nothing is saved and `rejected_reason` says why.
     """
+    problem = check_image_quality(image)
+    if problem is not None:
+        return InspectionResult("", 0.0, accepted=False, rejected_reason=problem)
+
     label, confidence = predict_fn(image)
 
     if confidence < min_confidence:
@@ -64,30 +96,43 @@ def record_inspection(
     )
 
 
-def scan_plant(send_command, capture, inspect, on_error=None) -> bool:
+def scan_plant(send_command, capture, inspect, on_error=None, require_stop=True) -> bool:
     """
     STOP -> capture -> inspect. Sends RESUME only if the inspection was
     accepted. Any exception (camera, model, ...) leaves the robot stopped.
-    Returns True if the robot was resumed.
+
+    If STOP could not be sent and require_stop is True, nothing is captured:
+    a robot that did not stop must not be scanned. Returns True only if the
+    robot was resumed.
     """
-    send_command("STOP")
+
+    def report(error):
+        if on_error is not None:
+            on_error(error)
+
+    if not send_command("STOP") and require_stop:
+        report(RuntimeError("Could not send STOP to the robot - scan cancelled."))
+        return False
 
     accepted = False
     try:
         accepted = bool(inspect(capture()))
     except Exception as error:
-        if on_error is not None:
-            on_error(error)
+        report(error)
 
-    if accepted:
-        send_command("RESUME")
-    return accepted
+    if not accepted:
+        return False
+
+    if not send_command("RESUME"):
+        report(RuntimeError("Inspection saved, but RESUME could not be sent."))
+        return False
+    return True
 
 
 def make_command_sender(get_robot):
     """
     Build send(command) for the dashboard buttons.
-    STOP -> robot.stop() (GPIO22 pulse); RESUME -> robot.forward() (GPIO17 pulse).
+    STOP -> robot.stop() (GPIO22 pulse); RESUME -> robot.forward() (GPIO6 pulse).
     Returns False if the robot/GPIO is unavailable or the command fails.
     """
 
