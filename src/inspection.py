@@ -152,3 +152,31 @@ def make_command_sender(get_robot):
             return False
 
     return send
+
+
+def make_controller_sender(link):
+    """
+    Phase 8.2: send(command) -> bool for scan_plant / AutoScanner / the
+    dashboard buttons, through the C++ controller (a robot_link.RobotLink).
+
+      "STOP"   -> controller STOP (the robot goes IDLE)
+      "RESUME" -> "carry on driving": START from IDLE, RESUME from
+                  SAFETY_STOP / LINE_LOST, nothing if already line following.
+                  Refused (False) after an unacknowledged reconnect, while
+                  the link is down, after an emergency stop, or when the
+                  controller does not permit movement (e.g. obstacle).
+
+    Same contract as make_command_sender: True only if the controller
+    accepted it. link.snapshot().last_command explains a False.
+    """
+    def send(command: str) -> bool:
+        try:
+            if command == "STOP":
+                return link.command("STOP").ok
+            if command == "RESUME":
+                return link.continue_moving().ok
+        except Exception:
+            return False
+        return False
+
+    return send

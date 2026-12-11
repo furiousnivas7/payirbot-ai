@@ -2,7 +2,11 @@
 PayirBot 2.0 - Streamlit Dashboard (Raspberry Pi)
 
 Pi:    USB webcam -> TFLite model -> SQLite -> this dashboard (phone/browser)
-ESP32: receives STOP / FORWARD pulses from the Pi's GPIO pins (robot_gpio.py).
+Robot: PAYIRBOT_ROBOT_BACKEND selects who drives it (see robot_backend.py):
+       controller   (default) the C++ controller owns all robot GPIO; this
+                    dashboard talks to it over its Unix socket (RobotLink).
+       legacy_esp32 the old ESP32 wiring, pulsed from robot_gpio.py.
+       none         no robot control.
 
 Images can also be uploaded or fetched from a URL for testing without a camera.
 Uses tflite-runtime when installed (Pi); falls back to TensorFlow (Mac).
@@ -35,13 +39,12 @@ try:
 except ImportError:
     cv2 = None
 
-try:
-    from robot_gpio import RobotGPIO
-except Exception:   # gpiozero missing (e.g. on a Mac)
-    RobotGPIO = None
-
+# NOTE: robot_gpio / gpiozero are never imported here. Only
+# robot_backend.py imports them, and only in legacy_esp32 mode, so Python can
+# never claim GPIO pins that the C++ controller owns.
 from auto_scan import AutoScanner, INFER_LOCK, SCAN_LOCK
-from inspection import make_command_sender, record_inspection, scan_plant
+from inspection import record_inspection, scan_plant
+from robot_backend import create_robot_backend
 from config import (
     TFLITE_MODEL_PATH,
     CLASS_NAMES,
@@ -126,21 +129,38 @@ def get_trust_level(precision: float) -> tuple:
 
 
 # ============================================================
-# ESP32 (GPIO)
+# ROBOT BACKEND (C++ controller / legacy ESP32 / none)
 # ============================================================
 
 @st.cache_resource
-def get_robot():
-    """Create the GPIO controller once (it owns the pins); None if unavailable."""
-    if RobotGPIO is None:
-        return None
-    try:
-        return RobotGPIO()
-    except Exception:
-        return None
+def get_robot_backend():
+    """
+    Created once per process and shared by every browser session. In
+    controller mode this starts the single RobotLink (one connection, one
+    heartbeat thread); reruns and new sessions reuse it.
+    """
+    return create_robot_backend()
 
 
-send_esp32_command = make_command_sender(get_robot)
+ROBOT = get_robot_backend()
+send_robot_command = ROBOT.send_command
+LINK = ROBOT.link   # RobotLink in controller mode, else None
+
+
+def last_command_problem():
+    """Why the last controller command failed (controller mode), or ""."""
+    if LINK is None:
+        return ""
+    outcome = LINK.snapshot().last_command
+    if outcome is None or outcome.ok:
+        return ""
+    return f"{outcome.code}: {outcome.message}" if outcome.code else outcome.message
+
+
+def robot_unavailable_message():
+    if ROBOT.mode == "controller":
+        return f"Robot command refused - {last_command_problem() or 'controller unavailable'}"
+    return f"Robot unavailable - {ROBOT.description}"
 
 
 # ============================================================
@@ -332,16 +352,126 @@ def run_inspection(image: Image.Image):
 
 
 # ============================================================
+# C++ CONTROLLER PANEL (controller mode)
+# ============================================================
+
+def render_controller_panel(link):
+    """
+    Status from RobotLink's cached snapshot (no socket wait), plus the
+    safety controls. Only button clicks talk to the controller, each bounded
+    by a ~1 s timeout; EMERGENCY STOP uses its own one-shot connection.
+    """
+    snap = link.snapshot()
+    status = snap.status or {}
+    state = status.get("state")
+
+    st.subheader("🤖 Robot controller")
+
+    # Emergency stop: always shown, first. Success ONLY on controller confirmation.
+    estop_col, info_col = st.columns([1, 2])
+    if estop_col.button("🛑 EMERGENCY STOP", type="primary", key="estop", use_container_width=True):
+        outcome = link.emergency_stop()
+        st.session_state["estop_outcome"] = outcome
+    info_col.caption(
+        "Sent on its own connection (does not wait for other robot commands). "
+        "It latches: RESET is required before the robot can move again."
+    )
+    outcome = st.session_state.get("estop_outcome")
+    if outcome is not None:
+        when = time.strftime("%H:%M:%S", time.localtime(outcome.at))
+        if outcome.ok:
+            st.success(f"Controller CONFIRMED the emergency stop at {when} (state {outcome.state}).")
+        else:
+            st.error(
+                f"⚠️ EMERGENCY STOP NOT CONFIRMED at {when}: {outcome.code} {outcome.message}. "
+                "The robot may still be moving - cut motor power with the physical switch."
+            )
+
+    # Connection
+    if snap.connection == "connected":
+        age = f"{snap.status_age:.1f} s ago" if snap.status_age is not None else "-"
+        st.success(f"🟢 Connected to the controller (status {age})")
+    elif snap.connection == "connecting":
+        st.info("⏳ Connecting to the controller...")
+    else:
+        retry = f"; retrying in {snap.retry_in:.1f} s" if snap.retry_in is not None else ""
+        st.error(f"🔴 Controller not connected: {snap.last_error or snap.connection}{retry}")
+    if snap.connection == "connected" and snap.status_age is not None and snap.status_age > 2.0:
+        st.warning(f"Status is stale ({snap.status_age:.1f} s old) - the shown state may be out of date.")
+
+    if snap.reconnected:
+        st.warning(
+            f"The controller connection was lost and re-established ({snap.reconnect_count}x). "
+            "The controller stopped the robot when the connection dropped; nothing was restarted. "
+            "START/RESUME stay blocked until you acknowledge this."
+        )
+        if st.button("Acknowledge reconnection", key="ack_reconnect"):
+            link.acknowledge_reconnect()
+            st.experimental_rerun() if not hasattr(st, "rerun") else st.rerun()
+
+    if not status:
+        return
+
+    safety = status.get("safety", {})
+    motors = status.get("motors", {})
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("State", state or "-")
+    c2.metric("Movement permitted", "yes" if status.get("movementPermitted") else "no")
+    c3.metric("Clear scans", f"{safety.get('consecutiveClearScans', 0)}/{safety.get('requiredClearScans', 3)}")
+    scan_age = safety.get("scanAgeMs")
+    c4.metric("Obstacle scan age", "none yet" if scan_age is None else f"{scan_age} ms",
+              help="Must be fresh (<= 500 ms) for the robot to move.")
+    st.caption(
+        f"Reason: {status.get('stateReason', '')} · safety {safety.get('state', '-')} "
+        f"({'fresh' if safety.get('scanFresh') else 'STALE'} scans"
+        f"{', obstacle latched' if safety.get('obstacleLatched') else ''}"
+        f"{', sensor fault latched' if safety.get('faultLatched') else ''}; "
+        f"threshold {safety.get('obstacleThresholdCm', '-')} cm) · motors L {motors.get('leftSpeed', 0):.2f} / "
+        f"R {motors.get('rightSpeed', 0):.2f} · motor power "
+        f"{'LOCKED (STBY LOW)' if motors.get('powerLocked') else 'enabled'} · controlling client "
+        f"{status.get('controllingClient')}"
+    )
+
+    if state in ("EMERGENCY_STOP", "ERROR"):
+        st.error(f"Robot is latched in {state}. It stays stopped until RESET, then needs START.")
+        confirm = st.checkbox("I have checked the robot and its surroundings are safe", key="reset_confirm")
+        if st.button("RESET controller", disabled=not confirm, key="reset"):
+            result = link.command("RESET")
+            if result.ok:
+                st.success("Reset to IDLE. The robot stays stopped until START.")
+            else:
+                st.error(f"RESET refused: {result.code} {result.message}")
+
+    problem = last_command_problem()
+    if problem:
+        st.caption(f"Last refused command: {problem}")
+
+    with st.expander("Controller diagnostics"):
+        if st.button("Load diagnostics", key="load_diag"):
+            ok, data = link.diagnostics()
+            if ok:
+                st.json(data)
+            else:
+                st.error(f"Diagnostics unavailable: {data}")
+
+
+# ============================================================
 # HEADER + STATUS
 # ============================================================
 
 st.title("🌱 PayirBot 2.0 - Crop Inspection Dashboard")
 
 status1, status2, status3 = st.columns(3)
-if get_robot() is not None:
-    status1.success("🟢 Robot GPIO ready")
+if ROBOT.mode == "controller":
+    _snap = LINK.snapshot()
+    if _snap.connection == "connected":
+        status1.success(f"🟢 Robot controller connected ({_snap.state})")
+    else:
+        status1.error(f"🔴 Robot controller {_snap.connection}")
+elif ROBOT.available:
+    status1.success(f"🟢 Robot: {ROBOT.description}")
 else:
-    status1.warning("🟡 Robot GPIO unavailable")
+    status1.warning(f"🟡 Robot: {ROBOT.description}")
 _model_outputs = int(load_interpreter().get_output_details()[0]["shape"][-1])
 if _model_outputs == len(CLASS_NAMES):
     status2.success(f"🟢 TFLite model ready ({_model_outputs} classes)")
@@ -355,15 +485,27 @@ else:
 st.divider()
 
 
+if LINK is not None:
+    render_controller_panel(LINK)
+    live_status = st.checkbox("Live robot status (refresh every 2 s)", value=True, key="live_status")
+    st.divider()
+else:
+    live_status = False
+
+
 # ============================================================
 # AUTO-SCAN (ESP32 plant signal -> scan)
 # ============================================================
 
 @st.cache_resource
 def get_auto_scanner():
-    """Background scanner; needs the Pi GPIO. None on a development machine."""
-    robot = get_robot()
-    if robot is None:
+    """
+    Background scanner; needs a "plant detected" signal. Only the legacy
+    ESP32 provides one. The C++ controller has no plant-detection event yet,
+    and obstacle detection must NOT be used as plant detection, so this is
+    None in controller mode (and on a development machine).
+    """
+    if not ROBOT.supports_auto_scan:
         return None
 
     interpreter = load_interpreter()   # load in the main thread, not the scan thread
@@ -399,8 +541,8 @@ def get_auto_scanner():
         return result.accepted
 
     return AutoScanner(
-        wait_for_plant=robot.wait_for_plant,
-        send_command=send_esp32_command,
+        wait_for_plant=ROBOT.wait_for_plant,
+        send_command=send_robot_command,
         capture=capture,
         inspect=inspect,
         latest=latest,
@@ -413,13 +555,19 @@ scanner = get_auto_scanner()
 auto_on = False
 
 if scanner is None:
-    st.info("Auto-scan needs the Raspberry Pi GPIO, which is not available here.")
+    if ROBOT.mode == "controller":
+        st.info(
+            "Auto-scan is unavailable: plant detection is not configured. The C++ controller has no "
+            "plant-detection event yet (obstacle detection is not used for this). Use SCAN PLANT below."
+        )
+    else:
+        st.info(f"Auto-scan needs the legacy ESP32 plant signal, which is not available here ({ROBOT.description}).")
 else:
     auto_on = st.checkbox(
         "Enable auto-scan (scan every time the ESP32 signals a plant)", key="auto_scan"
     )
     if auto_on and not scanner.running:
-        get_robot().clear_plant_signal()
+        ROBOT.clear_plant_signal()
         scanner.start()
     elif not auto_on and scanner.running:
         scanner.stop()
@@ -430,11 +578,11 @@ else:
         elif scanner.state in ("needs_attention", "error"):
             st.error(f"⚠️ {scanner.message}")
             if st.button("▶️ RESUME ROBOT", key="resume_after_attention"):
-                if send_esp32_command("RESUME"):
+                if send_robot_command("RESUME"):
                     scanner.acknowledge()
                     st.rerun() if hasattr(st, "rerun") else st.experimental_rerun()
                 else:
-                    st.error("Robot GPIO unavailable")
+                    st.error(robot_unavailable_message())
         else:
             st.success(f"🟢 {scanner.message}")
         st.caption("Healthy plants are only counted. Diseased plants appear below.")
@@ -469,17 +617,18 @@ st.divider()
 with st.expander("🛠 Manual controls (testing / emergency)", expanded=not auto_on):
     c_resume, c_stop, c_scan = st.columns(3)
 
-    if c_resume.button("▶️ RESUME ROBOT"):
-        if send_esp32_command("RESUME"):
+    resume_label = "▶️ START / RESUME ROBOT" if ROBOT.mode == "controller" else "▶️ RESUME ROBOT"
+    if c_resume.button(resume_label):
+        if send_robot_command("RESUME"):
             st.success("Robot moving")
         else:
-            st.error("Robot GPIO unavailable")
+            st.error(robot_unavailable_message())
 
     if c_stop.button("⛔ STOP ROBOT"):
-        if send_esp32_command("STOP"):
+        if send_robot_command("STOP"):
             st.warning("Robot stopped")
         else:
-            st.error("Robot GPIO unavailable")
+            st.error(robot_unavailable_message())
 
     if c_scan.button(
         "📷 SCAN PLANT", type="primary", disabled=auto_on
@@ -494,18 +643,20 @@ with st.expander("🛠 Manual controls (testing / emergency)", expanded=not auto
         # the operator can press SCAN PLANT again (or RESUME ROBOT to skip).
         with SCAN_LOCK:
             resumed = scan_plant(
-                send_esp32_command,
+                send_robot_command,
                 capture_from_camera,
                 show_and_inspect,
                 on_error=lambda e: st.error(f"Inspection failed: {e}"),
-                # On a development machine without GPIO there is nothing to stop
-                require_stop=RobotGPIO is not None,
+                # With no robot backend (development machine) there is nothing to stop
+                require_stop=ROBOT.available,
             )
 
         if resumed:
             st.info("Robot resumed.")
         else:
-            st.warning("Robot stays STOPPED. Press SCAN PLANT to retake, or RESUME ROBOT to skip.")
+            problem = last_command_problem()
+            st.warning("Robot stays STOPPED. Press SCAN PLANT to retake, or RESUME ROBOT to skip."
+                       + (f" (Controller: {problem})" if problem else ""))
 
 st.divider()
 
@@ -605,6 +756,20 @@ else:
 # AUTO-REFRESH while auto-scan is running
 # ============================================================
 
-if auto_on and scanner is not None and scanner.running:
-    time.sleep(3)
+def wait_then_rerun(seconds):
+    """
+    Sleep in small steps, touching a placeholder each step: Streamlit only
+    notices a new click at a Streamlit call, so this lets a click (e.g.
+    EMERGENCY STOP) interrupt the wait within ~0.1 s instead of `seconds`.
+    """
+    tick = st.empty()
+    for _ in range(int(seconds / 0.1)):
+        time.sleep(0.1)
+        tick.empty()
     (getattr(st, "rerun", None) or st.experimental_rerun)()
+
+
+if auto_on and scanner is not None and scanner.running:
+    wait_then_rerun(3)
+elif live_status:
+    wait_then_rerun(2)

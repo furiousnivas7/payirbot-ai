@@ -17,6 +17,13 @@ import argparse
 import threading
 import time
 
+# Phase 8.2: GPIO17 becomes the left ultrasonic TRIG (driven by the C++
+# controller) after the migration. Refuse unless the legacy ESP32 wiring is
+# explicitly selected, BEFORE importing gpiozero.
+from config import require_legacy_esp32
+
+require_legacy_esp32("test_plant_trigger.py")
+
 import cv2
 from gpiozero import DigitalInputDevice
 

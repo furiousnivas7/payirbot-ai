@@ -1,0 +1,29 @@
+# PayirBot dashboard (Streamlit). Template: deploy/install_pi.sh
+# --with-dashboard USER fills in @DASHBOARD_USER@, @REPO_DIR@, @VENV_DIR@ and
+# @DASHBOARD_ADDRESS@ and installs it as
+# /etc/systemd/system/payirbot-dashboard.service.
+#
+# The dashboard can send START to the robot and has no login, so by default
+# it listens on 127.0.0.1 only. Exposing it on the network
+# (--dashboard-address 0.0.0.0) lets anyone on that network drive the robot.
+
+[Unit]
+Description=PayirBot dashboard (AI inspection; robot commands via the controller socket)
+Wants=payirbot-controller.service
+After=payirbot-controller.service
+
+[Service]
+Type=simple
+User=@DASHBOARD_USER@
+# payirbot: access to /run/payirbot/controller.sock.
+SupplementaryGroups=payirbot @CAMERA_GROUP@
+WorkingDirectory=@REPO_DIR@
+Environment=PAYIRBOT_ROBOT_BACKEND=controller
+Environment=PAYIRBOT_CONTROLLER_SOCKET=/run/payirbot/controller.sock
+ExecStart=@VENV_DIR@/bin/streamlit run src/dashboard.py --server.headless true --server.address @DASHBOARD_ADDRESS@ --server.port 8501 --browser.gatherUsageStats false
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,78 @@
+# PayirBot robot controller (C++). Installed by deploy/install_pi.sh to
+# /etc/systemd/system/payirbot-controller.service.
+#
+# Safety:
+# - Starts in IDLE with motor power locked (STBY LOW). It never moves on its
+#   own: movement needs a START command from the dashboard AND three
+#   consecutive clear obstacle scans. Starting at boot therefore cannot
+#   move the robot.
+# - Only the mock backend exists: the binary refuses any other backend, and
+#   this unit names `--backend mock` explicitly. Switching to a real GPIO
+#   backend is a later, reviewed change to this file (see deploy/README.md).
+# - Watchdog: the controller pings systemd only while its main loop,
+#   loop-supervisor and obstacle-scan threads are all making progress. If the
+#   pings stop, systemd kills it (SIGABRT) and restarts it; the new process
+#   starts in IDLE with STBY LOW like any start.
+
+[Unit]
+Description=PayirBot robot controller (owns the robot GPIO; starts IDLE, STBY LOW)
+After=local-fs.target
+# Give up after 5 failed starts in 2 minutes instead of restarting forever.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=payirbot
+Group=payirbot
+ExecStart=/usr/local/lib/payirbot/payirbot_controller --backend mock --socket /run/payirbot/controller.sock
+
+# /run/payirbot: owned by payirbot:payirbot, mode 0750. The socket inside is
+# created 0660 by the controller, so only the payirbot group can connect.
+# Add the dashboard's user to that group (or use the dashboard unit, which
+# gets it through SupplementaryGroups=payirbot).
+RuntimeDirectory=payirbot
+RuntimeDirectoryMode=0750
+UMask=0077
+
+WatchdogSec=2s
+TimeoutStartSec=15s
+TimeoutStopSec=10s
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=3s
+# Do not restart after errors a restart cannot fix:
+# 1 = GPIO initialisation failed, 2 = bad arguments/environment, 4 = setup failed.
+RestartPreventExitStatus=1 2 4
+
+# Hardening. The mock backend needs no devices and no network.
+# A future real GPIO backend will need device access to the Pi's GPIO
+# character device; which one (and which group) must be read from the Pi
+# (gpiodetect / ls -l /dev/gpiochip*), not assumed. That change replaces
+# PrivateDevices=yes with explicit DeviceAllow= lines and is reviewed with
+# the backend itself.
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
