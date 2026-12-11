@@ -152,3 +152,65 @@ REALWORLD_SAMPLE_FRACTION = 0.0
 # Softens one-hot targets; PlantDoc labels are noisy and this also curbs
 # over-confident predictions on lab-style images.
 LABEL_SMOOTHING = 0.1
+
+# ─────────────────────────────────────────────
+# ROBOT CONTROL BACKEND (Phase 8.2)
+# ─────────────────────────────────────────────
+# Who drives the robot hardware. Exactly ONE owner of the robot GPIO pins:
+#   "controller"    the C++ controller (pi_controller/) owns ALL robot GPIO;
+#                   Python only talks to it over its Unix socket and must
+#                   never import robot_gpio / gpiozero. (default)
+#   "legacy_esp32"  the old wiring: Python pulses GPIO pins to an ESP32
+#                   (robot_gpio.py). Only valid while the ESP32 wiring is
+#                   still in place and the C++ controller is NOT running.
+#   "none"          no robot control (AI / dashboard only).
+# The legacy pins collide with the C++ pin map (e.g. BCM 25 = STBY), so the
+# legacy mode must be chosen explicitly. Override with PAYIRBOT_ROBOT_BACKEND.
+
+ROBOT_BACKENDS = ("controller", "legacy_esp32", "none")
+ROBOT_BACKEND = os.environ.get("PAYIRBOT_ROBOT_BACKEND", "controller").strip().lower()
+if ROBOT_BACKEND not in ROBOT_BACKENDS:
+    raise ValueError(
+        f"PAYIRBOT_ROBOT_BACKEND={ROBOT_BACKEND!r} is not one of {', '.join(ROBOT_BACKENDS)}"
+    )
+
+# Unix socket of the C++ controller (same default as controller_client.py).
+CONTROLLER_SOCKET_PATH = os.environ.get("PAYIRBOT_CONTROLLER_SOCKET", "/run/payirbot/controller.sock")
+
+
+def require_legacy_esp32(tool_name):
+    """
+    Exit (code 2) unless the legacy ESP32 backend is selected. Called by the
+    legacy GPIO tools BEFORE they import robot_gpio / gpiozero, so they can
+    never claim pins that the C++ controller owns.
+    """
+    import socket
+    import sys
+
+    if ROBOT_BACKEND == "legacy_esp32":
+        # Even in legacy mode: never while a C++ controller owns the GPIO.
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(0.5)
+        try:
+            probe.connect(CONTROLLER_SOCKET_PATH)
+            live = True
+        except OSError:
+            live = False
+        finally:
+            probe.close()
+        if live:
+            sys.stderr.write(
+                f"{tool_name}: a C++ controller is running on {CONTROLLER_SOCKET_PATH} and owns the\n"
+                f"robot GPIO. Stop it before using the legacy ESP32 tools.\n"
+            )
+            raise SystemExit(2)
+        return
+    if ROBOT_BACKEND != "legacy_esp32":
+        sys.stderr.write(
+            f"{tool_name} uses the legacy ESP32 GPIO pins (robot_gpio.py), which collide with\n"
+            f"the C++ controller's pins (BCM 25 would be STBY). Refusing to run with\n"
+            f"PAYIRBOT_ROBOT_BACKEND={ROBOT_BACKEND!r}.\n"
+            f"Only on the OLD ESP32 wiring, with the C++ controller stopped:\n"
+            f"    PAYIRBOT_ROBOT_BACKEND=legacy_esp32 python3 src/{tool_name}\n"
+        )
+        raise SystemExit(2)

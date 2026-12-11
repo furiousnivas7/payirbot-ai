@@ -1,6 +1,14 @@
 """
 PayirBot 2.0 - Robot GPIO control (Raspberry Pi -> ESP32)
 
+LEGACY (Phase 8.2): only for the old ESP32 wiring, selected explicitly with
+PAYIRBOT_ROBOT_BACKEND=legacy_esp32. After the migration to the C++
+controller (pi_controller/) these pins COLLIDE with the controller's pin map:
+BCM 25 (SERVO 90 here) is the motor driver's STBY, 23/24/27/22 are motor
+direction lines, 6 is an IR sensor input and 17 an ultrasonic trigger.
+Never use this module while the C++ controller is running; robot_backend.py
+refuses to, and the dashboard never imports it in controller mode.
+
 The Pi only sends digital signals. The ESP32 drives the motors, runs the
 line-following algorithm and moves the servo.
 

@@ -17,6 +17,12 @@ Run (do NOT run while the dashboard is running - one process owns the GPIO):
 import signal
 import sys
 
+# Phase 8.2: refuse unless the legacy ESP32 wiring is explicitly selected,
+# BEFORE importing anything that touches GPIO (see config.ROBOT_BACKEND).
+from config import require_legacy_esp32
+
+require_legacy_esp32("robot_keyboard.py")
+
 from evdev import InputDevice, ecodes, list_devices
 
 from robot_gpio import RobotGPIO

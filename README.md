@@ -121,6 +121,13 @@ python src/convert_to_tflite.py
 streamlit run src/dashboard.py
 ```
 
+The dashboard controls the robot through the C++ controller in `pi_controller/`
+by default (`PAYIRBOT_ROBOT_BACKEND=controller`). Use
+`PAYIRBOT_ROBOT_BACKEND=none` for inspection only. See
+`pi_controller/README.md` ("Python dashboard integration") for the modes, the
+controller socket and the ESP32 migration checklist, and `deploy/README.md`
+for running the controller as a systemd service on the Raspberry Pi.
+
 ## Project layout
 
 Key folders and files:
