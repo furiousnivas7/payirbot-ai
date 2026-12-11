@@ -13,7 +13,7 @@ Motor power stays locked (STBY LOW) in every build.
 | `build_pi.sh` | Release build + all tests, as your normal user (never root). Motor power is configured OFF. |
 | `install_pi.sh` | Installs the binary and unit files. Checks the binary first. Does not enable or start anything unless asked. |
 | `uninstall_pi.sh` | Stops, disables and removes what `install_pi.sh` added. |
-| `check_pi.sh` | Read-only report: board, OS, GPIO chips, PWM, boot config, groups, service state, socket, controller STATUS. |
+| `check_pi.sh` | Read-only report: board, OS, kernel, GPIO chips and line owners, libgpiod/lgpio/pigpio, the 17 controller pins (mode/level/pull), PWM, boot config and overlays, audio, hardware watchdog (sysfs only), under-voltage flags, Python, groups, service state, socket, controller STATUS. Claims no GPIO line, writes nothing, opens no watchdog device. |
 | `systemd/payirbot-controller.service` | The controller unit. |
 | `systemd/payirbot-dashboard.service.in` | Optional dashboard unit template. |
 
@@ -125,7 +125,7 @@ Start with `deploy/check_pi.sh` and `journalctl -u payirbot-controller -n 50`.
 The service file is ready for the mock controller only. Real hardware needs,
 in this order, each as a separate reviewed change:
 
-1. **Pi diagnostics**: send the `check_pi.sh` output. It decides the libgpiod
+1. **Pi diagnostics**: run `deploy/check_pi.sh > pi-diagnostics.txt 2>&1` (no sudo) and send the file. It decides the libgpiod
    version, the GPIO chip, PWM availability and permissions.
 2. **Real GPIO / PWM / timing backends** written against those headers, and
    tested on the bench with the motors disconnected.
