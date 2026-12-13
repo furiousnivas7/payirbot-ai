@@ -6,6 +6,7 @@ Run:
     python3 -m unittest discover -s tests -v
 """
 
+import importlib.util
 import os
 import re
 import shutil
@@ -22,9 +23,9 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 import robot  # noqa: E402
 from controller_client import ControllerClient, ControllerCommandError, send_emergency_stop  # noqa: E402
 from inspection import InspectionResult  # noqa: E402
-from line_follower import LineFollower, LineFollowerConfig  # noqa: E402
+from line_follower import BRAKE, LineFollower, LineFollowerConfig  # noqa: E402
 from plant_trigger import PlantTriggerConfig, SideTrigger  # noqa: E402
-from robot_hw import MockHardware, TrackSimulator  # noqa: E402
+from robot_hw import FAR_CM, LgpioConfig, LgpioHardware, MockHardware, TrackSimulator  # noqa: E402
 from robot_pins import PINS, RESERVED_BCM  # noqa: E402
 
 CENTRE = (False, False, True, False, False)
@@ -51,73 +52,86 @@ class PinMapTest(unittest.TestCase):
 
 
 class LineFollowerTest(unittest.TestCase):
+    """The steering of the hand-tested lgpio script (duty %, shown as fractions)."""
+
     def setUp(self):
-        self.cfg = LineFollowerConfig(kp=0.1, kd=0.0, base_speed=0.4, max_speed=0.6,
-                                      pivot_threshold=1.5, pivot_speed=0.5, search_speed=0.3, lost_timeout_s=1.0)
-        self.f = LineFollower(self.cfg)
+        self.f = LineFollower(LineFollowerConfig())     # the script's values
 
-    def test_centred_line_drives_straight(self):
+    def test_centred_line_cruises_at_base_speed(self):
         c = self.f.update(CENTRE, 0.0)
-        self.assertEqual((c.mode, c.position, c.left, c.right), ("follow", 0.0, 0.4, 0.4))
+        self.assertEqual((c.mode, c.position, c.left, c.right), ("follow", 0.0, 0.6, 0.6))
 
-    def test_line_slightly_left_turns_left(self):
-        c = self.f.update((False, True, True, False, False), 0.0)   # position -0.5
-        self.assertEqual(c.position, -0.5)
-        self.assertLess(c.left, c.right)
-        self.assertAlmostEqual(c.left, 0.35)
-        self.assertAlmostEqual(c.right, 0.45)
+    def test_gentle_correction(self):
+        c = self.f.update((False, True, True, False, False), 0.0)    # error -0.5
+        self.assertEqual(c.mode, "follow")
+        self.assertAlmostEqual(c.left, 0.49)                          # 60 - 22*0.5 = 49 %
+        self.assertAlmostEqual(c.right, 0.71)                         # 60 + 11 = 71 %
 
-    def test_line_right_turns_right(self):
-        c = self.f.update((False, False, False, True, False), 0.0)
-        self.assertGreater(c.left, c.right)
+    def test_wheel_rules_stall_pivot_and_cap(self):
+        f = self.f
+        self.assertEqual(f.wheel_speeds(0.0), (60.0, 60.0))
+        self.assertEqual(f.wheel_speeds(0.7), (75.4, 0.0))           # 44.6 % < 45 % min run -> stop
+        self.assertEqual(f.wheel_speeds(1.7), (85.0, -48.0))         # cap 85 %; 22.6 % < 25 % -> reverse 48 %
+        self.assertEqual(f.wheel_speeds(-1.7), (-48.0, 85.0))
 
-    def test_sharp_left_is_a_fast_pivot(self):
-        for sensors in [(True, False, False, False, False), (True, True, False, False, False)]:
-            c = self.f.update(sensors, 0.0)
-            self.assertEqual((c.mode, c.left, c.right), ("pivot", -0.5, 0.5))
+    def test_line_under_s2_or_s4_is_a_brake_turn(self):
+        c = self.f.update((False, True, False, False, False), 0.0)   # error -1 -> turn left
+        self.assertEqual((c.mode, c.left, c.right), ("turn", BRAKE, 1.0))
+        c = self.f.update((False, False, False, True, False), 0.1)
+        self.assertEqual((c.mode, c.left, c.right), ("turn", 1.0, BRAKE))
 
-    def test_sharp_right_is_a_fast_pivot(self):
-        c = self.f.update((False, False, False, False, True), 0.0)
-        self.assertEqual((c.mode, c.left, c.right), ("pivot", 0.5, -0.5))
+    def test_inner_wheel_can_reverse_instead_of_brake(self):
+        f = LineFollower(LineFollowerConfig(turn_inner_reverse=40))
+        c = f.update((False, False, False, True, False), 0.0)
+        self.assertEqual((c.left, c.right), (1.0, -0.4))
+
+    def test_sharp_corner_holds_the_turn_until_centred(self):
+        c = self.f.update((True, False, False, False, False), 0.0)    # S1 only
+        self.assertEqual((c.mode, c.left, c.right), ("sharp_turn", BRAKE, 1.0))
+        c = self.f.update((False, False, False, False, False), 0.05)   # line between sensors: search, same way
+        self.assertEqual((c.mode, c.left, c.right), ("search", BRAKE, 1.0))
+        c = self.f.update((False, True, True, False, False), 0.1)      # still left of centre: keep turning
+        self.assertEqual(c.mode, "sharp_turn")
+        c = self.f.update(CENTRE, 0.15)                                # centred -> normal following
+        self.assertEqual((c.mode, c.left, c.right), ("follow", 0.6, 0.6))
+
+    def test_both_outer_sensors_is_not_a_sharp_turn(self):
+        c = self.f.update((True, True, True, True, True), 0.0)         # crossing / wide marker
+        self.assertEqual((c.mode, c.position, c.left, c.right), ("follow", 0.0, 0.6, 0.6))
 
     def test_derivative_term(self):
-        f = LineFollower(LineFollowerConfig(kp=0.0, kd=0.1, base_speed=0.4, max_speed=0.6))
+        f = LineFollower(LineFollowerConfig(kp=0.0, kd=1.0))
         f.update(CENTRE, 0.0)
-        c = f.update((False, False, False, True, False), 0.1)   # moved +1 in 0.1 s -> d = 10
-        self.assertAlmostEqual(c.left, 0.6)                       # 0.4 + 1.0, clamped to max
-        self.assertAlmostEqual(c.right, 0.0)                      # 0.4 - 1.0, clamped to 0
+        c = f.update((False, False, True, True, False), 0.1)           # +0.5 in 0.1 s -> d = 5 -> +/-5 %
+        self.assertAlmostEqual(c.left, 0.65)
+        self.assertAlmostEqual(c.right, 0.55)
 
-    def test_speeds_are_clamped(self):
-        f = LineFollower(LineFollowerConfig(kp=5.0, kd=0.0, base_speed=0.4, max_speed=0.6, pivot_threshold=2.0))
-        c = f.update((False, False, False, True, False), 0.0)
-        self.assertEqual((c.left, c.right), (0.6, 0.0))
-
-    def test_all_sensors_on_drives_straight(self):
-        c = self.f.update((True,) * 5, 0.0)
-        self.assertEqual((c.mode, c.position), ("follow", 0.0))
+    def test_derivative_dt_floor(self):
+        f = LineFollower(LineFollowerConfig(kp=0.0, kd=1.0))
+        f.update(CENTRE, 0.0)
+        c = f.update((False, False, True, True, False), 0.0)           # dt 0 -> floored at 5 ms
+        self.assertAlmostEqual(c.left, 0.85)                            # 60 + 100 capped at 85
 
     def test_never_seen_line_does_not_move(self):
         c = self.f.update((False,) * 5, 0.0)
         self.assertEqual((c.mode, c.left, c.right), ("lost", 0.0, 0.0))
 
-    def test_lost_line_searches_toward_last_side_then_stops(self):
-        self.f.update((False, True, False, False, False), 0.0)      # line was left
-        c = self.f.update((False,) * 5, 0.5)
-        self.assertEqual((c.mode, c.left, c.right), ("search", -0.3, 0.3))
-        self.assertEqual(self.f.update((False,) * 5, 1.0).mode, "search")    # exactly the timeout
-        c = self.f.update((False,) * 5, 1.001)
+    def test_line_lost_right_after_off_centre_searches_then_gives_up(self):
+        self.f.update((False, False, False, True, False), 0.0)        # seen right
+        c = self.f.update((False,) * 5, 0.2)                          # within 0.25 s memory
+        self.assertEqual((c.mode, c.left, c.right), ("search", 1.0, BRAKE))
+        self.assertEqual(self.f.update((False,) * 5, 2.2).mode, "search")     # exactly 2.0 s
+        self.assertEqual(self.f.update((False,) * 5, 2.21).mode, "lost")
+
+    def test_line_lost_after_being_centred_stops(self):
+        self.f.update((False, False, False, True, False), 0.0)
+        self.f.update(CENTRE, 0.1)
+        c = self.f.update((False,) * 5, 0.5)                          # off-centre was 0.5 s ago: end of line
         self.assertEqual((c.mode, c.left, c.right), ("lost", 0.0, 0.0))
 
-    def test_reacquire_has_no_derivative_kick(self):
-        f = LineFollower(LineFollowerConfig(kp=0.0, kd=1.0, base_speed=0.4, max_speed=0.6))
-        f.update((False, True, False, False, False), 0.0)
-        f.update((False,) * 5, 0.1)
-        c = f.update((False, False, False, True, False), 0.2)
-        self.assertEqual((c.left, c.right), (0.4, 0.4))
-
     def test_invalid_config_is_rejected(self):
-        for bad in [dict(base_speed=1.5), dict(kp=-1), dict(base_speed=0.7, max_speed=0.6),
-                    dict(weights=(1, 2, 3)), dict(pivot_threshold=0), dict(pivot_speed=0.9, max_speed=0.6)]:
+        for bad in [dict(base_speed=150), dict(kp=-1), dict(min_run=70), dict(weights=(1, 2, 3)),
+                    dict(turn_assist_error=0), dict(pivot_below=50)]:
             with self.assertRaises(ValueError, msg=bad):
                 LineFollower(LineFollowerConfig(**bad))
         with self.assertRaises(ValueError):
@@ -127,7 +141,7 @@ class LineFollowerTest(unittest.TestCase):
 class PlantTriggerTest(unittest.TestCase):
     def setUp(self):
         self.t = SideTrigger(PlantTriggerConfig(trigger_cm=10, min_cm=2, required_hits=3, rearm_cm=15,
-                                                required_clear=3))
+                                                required_clear=3, rearm_after_s=None))
 
     def feed(self, values):
         return [self.t.update(v) for v in values]
@@ -157,8 +171,30 @@ class PlantTriggerTest(unittest.TestCase):
         self.assertTrue(self.t.armed)
         self.assertEqual(self.feed([8, 8, 8]), [False, False, True])        # the next plant
 
+    def test_far_counts_as_clear(self):
+        self.feed([8, 8, 8])
+        self.feed([FAR_CM] * 3)
+        self.assertTrue(self.t.armed)
+
+    def test_default_is_two_hits_like_the_script(self):
+        t = SideTrigger()
+        self.assertEqual([t.update(v, 0.0) for v in (8, 8)], [False, True])
+
+    def test_cooldown_rearms_only_after_the_scan_finished(self):
+        t = SideTrigger(PlantTriggerConfig(required_hits=2, rearm_after_s=3.0))
+        t.update(8, 0.0)
+        self.assertTrue(t.update(8, 0.0))
+        t.update(8, 10.0)
+        self.assertFalse(t.armed)                 # no timer until the scan finished
+        t.start_cooldown(10.0)
+        t.update(8, 12.99)
+        self.assertFalse(t.armed)
+        t.update(8, 13.0)
+        self.assertTrue(t.armed)                  # pots touching each other: the next one is scanned too
+
     def test_invalid_config(self):
-        for bad in [dict(rearm_cm=10), dict(min_cm=0), dict(required_hits=0), dict(min_cm=12)]:
+        for bad in [dict(rearm_cm=10), dict(min_cm=0), dict(required_hits=0), dict(min_cm=12),
+                    dict(rearm_after_s=0)]:
             with self.assertRaises(ValueError, msg=bad):
                 SideTrigger(PlantTriggerConfig(**bad))
 
@@ -170,7 +206,7 @@ class RobotTest(unittest.TestCase):
         self.hw = MockHardware(images=[])
         self.hw.ir = CENTRE
         self.hw.distances = {"left": 50.0, "right": 50.0}
-        cfg = robot.RobotConfig(servo_settle_s=0.5, ultrasonic_interval_s=0.05, **config)
+        cfg = robot.RobotConfig(servo_settle_s=0.5, ultrasonic_interval_s=0.02, **config)
         self.r = robot.Robot(self.hw, inspect, cfg, clock=lambda: self.t, background_jobs=False)
         self.t = 0.0
         return self.r
@@ -198,19 +234,19 @@ class RobotTest(unittest.TestCase):
         self.run_for(0.1)
         self.assertEqual(self.r.state, "LINE_FOLLOWING")
         self.assertTrue(self.hw.standby_enabled)
-        self.assertEqual((self.hw.left, self.hw.right), (0.35, 0.35))
+        self.assertEqual((self.hw.left, self.hw.right), (0.6, 0.6))
 
     def scan_side(self, side, angle):
         self.make()
         self.r.start("c", now=0.0)
         self.run_for(0.1)
         self.hw.distances[side] = 6.0
-        self.run_for(0.2)                                  # 3 readings at 0.05 s
+        self.run_for(0.15)                                 # 2 readings of that side (sides alternate)
         self.assertEqual(self.r.state, "SCANNING_PLANT")
         self.assertFalse(self.hw.moving)
         self.assertEqual(self.hw.servo_angle, angle)
         self.assertEqual(self.hw.captures, 0)              # not before the servo settled
-        self.run_for(0.5)
+        self.run_for(0.55)
         self.assertEqual(self.hw.captures, 1)
         self.assertFalse(self.hw.moving)
         self.assertEqual(self.r.scans_done, 1)
@@ -227,12 +263,25 @@ class RobotTest(unittest.TestCase):
         self.scan_side("right", 90.0)
 
     def test_same_plant_is_scanned_once(self):
-        self.make()
+        self.make(plant=PlantTriggerConfig(rearm_after_s=None))
         self.r.start("c", now=0.0)
         self.hw.distances["left"] = 6.0
-        self.run_for(5.0)                                  # the plant stays beside the robot
+        self.run_for(8.0)                                  # the plant stays beside the robot
         self.assertEqual(self.hw.captures, 1)
         self.assertEqual(self.r.state, "LINE_FOLLOWING")
+
+    def test_cooldown_counts_from_the_end_of_the_scan(self):
+        self.make()                                        # default: re-arm 3 s after the scan
+        self.r.start("c", now=0.0)
+        self.hw.distances["left"] = 6.0                    # a continuous row of pots
+        self.run_for(1.5)
+        self.assertEqual(self.hw.captures, 1)
+        finished = next(e for e in self.r.events if e["detail"] == "plant scan finished; line following")
+        self.assertTrue(finished)
+        self.run_for(2.5)                                  # < 3 s of driving since the scan ended
+        self.assertEqual(self.hw.captures, 1)
+        self.run_for(1.0)
+        self.assertEqual(self.hw.captures, 2)
 
     def test_plants_on_both_sides_scans_left_then_right(self):
         self.make()
@@ -315,22 +364,45 @@ class RobotTest(unittest.TestCase):
         self.assertEqual(self.r.state, "EMERGENCY_STOP")
         self.assertFalse(self.hw.moving)
 
-    def test_line_lost_stops_after_timeout_and_resume_continues(self):
+    def test_line_lost_searches_then_stops_and_resume_continues(self):
         self.make()
         self.r.start("c", now=0.0)
-        self.hw.ir = (False, True, False, False, False)
+        self.hw.ir = (False, True, False, False, False)       # line left
         self.run_for(0.1)
         self.hw.ir = (False,) * 5
-        self.run_for(0.5)
-        self.assertEqual(self.r.state, "LINE_FOLLOWING")       # still searching
-        self.assertEqual((self.hw.left, self.hw.right), (-0.35, 0.35))
-        self.run_for(0.6)
+        self.run_for(1.0)
+        self.assertEqual(self.r.state, "LINE_FOLLOWING")       # still searching (2 s)
+        self.assertEqual((self.hw.left, self.hw.right), (BRAKE, 1.0))
+        self.run_for(1.1)                                      # search over -> motors stop at once
+        self.assertEqual(self.r.state, "LINE_FOLLOWING")
+        self.assertFalse(self.hw.moving)
+        self.run_for(0.3)                                      # still gone after the grace -> LINE_LOST
         self.assertEqual(self.r.state, "LINE_LOST")
         self.assertFalse(self.hw.moving)
         self.hw.ir = CENTRE
         self.assertTrue(self.r.resume("c", now=self.t).ok)
         self.run_for(0.1)
         self.assertTrue(self.hw.moving)
+
+    def test_short_line_flicker_does_not_latch_line_lost(self):
+        self.make()
+        self.r.start("c", now=0.0)
+        self.run_for(0.5)                                      # centred for a while
+        self.hw.ir = (False,) * 5
+        self.run_for(0.2)                                      # gone 0.2 s < 0.3 s grace
+        self.assertFalse(self.hw.moving)
+        self.hw.ir = CENTRE
+        self.run_for(0.1)
+        self.assertEqual(self.r.state, "LINE_FOLLOWING")
+        self.assertTrue(self.hw.moving)
+
+    def test_status_reports_brake_as_zero_speed(self):
+        self.make()
+        self.r.start("c", now=0.0)
+        self.hw.ir = (False, True, False, False, False)
+        self.run_for(0.05)
+        motors = self.r.status(now=self.t)["motors"]
+        self.assertEqual((motors["leftSpeed"], motors["leftBrake"], motors["rightSpeed"]), (0.0, True, 1.0))
 
     def test_client_heartbeat_boundary(self):
         self.make()
@@ -449,7 +521,7 @@ class RobotTest(unittest.TestCase):
             if r.last_line:
                 modes.add(r.last_line.mode)
         self.assertEqual(r.state, "LINE_FOLLOWING")
-        self.assertIn("pivot", modes)
+        self.assertIn("turn", modes)
         self.assertGreaterEqual(r.scans_done, 3)
 
 
@@ -592,11 +664,172 @@ class NoGpioImportTest(unittest.TestCase):
         result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_gpio_hardware_is_refused_for_now(self):
-        result = subprocess.run([sys.executable, "src/robot.py", "--hardware", "gpio"], cwd=ROOT,
-                                capture_output=True, text=True, timeout=60)
+    @unittest.skipIf(importlib.util.find_spec("lgpio") is not None, "lgpio is installed here")
+    def test_gpio_without_lgpio_fails_cleanly(self):
+        data = tempfile.mkdtemp(prefix="pr-data-")
+        try:
+            result = subprocess.run([sys.executable, "src/robot.py", "--hardware", "gpio", "--inspect", "fake",
+                                     "--data-dir", data, "--socket", os.path.join(data, "s.sock")],
+                                    cwd=ROOT, capture_output=True, text=True, timeout=60)
+        finally:
+            shutil.rmtree(data, ignore_errors=True)
         self.assertEqual(result.returncode, 2)
-        self.assertIn("not written yet", result.stderr)
+        self.assertIn("lgpio is not installed", result.stderr)
+
+
+class FakeLgpio:
+    """Records what LgpioHardware does to the GPIO lines (no hardware)."""
+
+    def __init__(self, busy=()):
+        self.busy = set(busy)
+        self.claimed_out = {}
+        self.claimed_in = []
+        self.levels = {}
+        self.pwm = {}
+        self.servo = []
+        self.reads = {}
+        self.freed = []
+        self.closed = False
+
+    def gpiochip_open(self, n):
+        return 7
+
+    def gpiochip_close(self, chip):
+        self.closed = True
+
+    def gpio_claim_output(self, chip, pin, level):
+        if pin in self.busy:
+            raise Exception("GPIO busy")
+        self.claimed_out[pin] = level
+        self.levels[pin] = level
+
+    def gpio_claim_input(self, chip, pin):
+        if pin in self.busy:
+            raise Exception("GPIO busy")
+        self.claimed_in.append(pin)
+
+    def gpio_free(self, chip, pin):
+        self.freed.append(pin)
+
+    def gpio_write(self, chip, pin, level):
+        self.levels[pin] = level
+
+    def gpio_read(self, chip, pin):
+        value = self.reads.get(pin, 1)
+        return value() if callable(value) else value
+
+    def tx_pwm(self, chip, pin, freq, duty):
+        self.pwm[pin] = (freq, duty)
+
+    def tx_servo(self, chip, pin, pulse, freq=50):
+        self.servo.append(pulse)
+
+
+class LgpioHardwareTest(unittest.TestCase):
+    def make(self, **config):
+        self.lg = FakeLgpio()
+        return LgpioHardware(LgpioConfig(kick_s=0.0, **config), lgpio_module=self.lg)
+
+    def test_claims_every_pin_low_and_starts_safe(self):
+        hw = self.make()
+        self.assertEqual(sorted(self.lg.claimed_out), sorted([25, 12, 23, 24, 13, 27, 22, 4, 17, 26]))
+        self.assertTrue(all(level == 0 for level in self.lg.claimed_out.values()))
+        self.assertEqual(sorted(self.lg.claimed_in), [5, 6, 16, 18, 19, 20, 21])
+        self.assertEqual(next(iter(self.lg.claimed_out)), 25)          # STBY first
+        self.assertFalse(hw.standby_enabled)
+
+    def test_busy_pin_releases_everything(self):
+        lg = FakeLgpio(busy={5})
+        with self.assertRaises(RuntimeError) as error:
+            LgpioHardware(LgpioConfig(), lgpio_module=lg)
+        self.assertIn("another robot script", str(error.exception))
+        self.assertEqual(sorted(lg.freed), sorted(lg.claimed_out))
+        self.assertTrue(lg.closed)
+
+    def test_left_polarity_matches_the_script(self):
+        hw = self.make()
+        hw.set_standby(True)
+        hw.set_motors(0.6, 0.6)
+        lv = self.lg.levels
+        self.assertEqual((lv[24], lv[23]), (1, 0))      # left forward: AIN1 = BCM24 high (script)
+        self.assertEqual((lv[27], lv[22]), (1, 0))      # right forward: BIN1 high
+        self.assertEqual(self.lg.pwm[12], (5000, 60.0))
+        self.assertEqual(self.lg.pwm[13], (5000, 60.0))
+
+    def test_minimum_duty_reverse_and_brake(self):
+        hw = self.make()
+        hw.set_motors(0.6, 0.6)                          # leave standstill first
+        hw.set_motors(0.2, -0.48)
+        self.assertEqual(self.lg.pwm[12], (5000, 45.0))  # never below 45 %
+        self.assertEqual((self.lg.levels[27], self.lg.levels[22]), (0, 1))
+        self.assertEqual(self.lg.pwm[13], (5000, 48.0))
+        hw.set_motors(BRAKE, 1.0)
+        self.assertEqual((self.lg.levels[24], self.lg.levels[23], self.lg.pwm[12]), (1, 1, (5000, 100)))
+
+    def test_kick_start_from_standstill(self):
+        hw = self.make()
+        writes = []
+        original = self.lg.tx_pwm
+        self.lg.tx_pwm = lambda chip, pin, freq, duty: (writes.append((pin, duty)), original(chip, pin, freq, duty))
+        hw.set_motors(0.6, BRAKE)
+        self.assertEqual(writes[:2], [(12, 80.0), (13, 100)])     # kick the turning wheel, brake stays
+        self.assertEqual(self.lg.pwm[12], (5000, 60.0))
+        writes.clear()
+        hw.set_motors(0.7, BRAKE)                                  # already moving: no kick
+        self.assertEqual(writes, [(12, 70.0)])
+
+    def test_stop_now_and_close(self):
+        hw = self.make()
+        hw.set_standby(True)
+        hw.set_motors(1.0, 1.0)
+        hw.stop_now()
+        self.assertEqual(self.lg.levels[25], 0)
+        self.assertEqual((self.lg.pwm[12][1], self.lg.pwm[13][1]), (0, 0))
+        self.assertTrue(all(self.lg.levels[p] == 0 for p in (23, 24, 27, 22)))
+        hw.set_servo(-90)
+        hw.close()
+        self.assertEqual(self.lg.servo[-1], 0)                     # servo signal off
+        self.assertTrue(self.lg.closed)
+        self.assertEqual(sorted(self.lg.freed), sorted(list(self.lg.claimed_out) + self.lg.claimed_in))
+
+    def test_servo_pulses_match_the_script(self):
+        hw = self.make()
+        for angle, pulse in [(-90, 2400), (0, 1500), (90, 600), (-45, 1950), (45, 1050)]:
+            hw.set_servo(angle)
+            self.assertEqual(self.lg.servo[-1], pulse, angle)
+        with self.assertRaises(ValueError):
+            hw.set_servo(120)
+
+    def test_ir_active_low(self):
+        hw = self.make()
+        self.lg.reads.update({5: 1, 6: 0, 16: 0, 20: 1, 21: 1})
+        self.assertEqual(hw.read_ir(), (False, True, True, False, False))
+
+    def fake_echo(self, high_for_s, start_after_s=0.0001):
+        """ECHO rises after start_after_s and stays high for high_for_s (None = never rises)."""
+        clock = [0.0]
+
+        def tick():
+            clock[0] += 0.00001
+            return clock[0]
+
+        def echo():
+            t = clock[0]
+            if high_for_s is None:
+                return 0
+            return 1 if start_after_s <= t < start_after_s + high_for_s else 0
+
+        self.lg.reads[18] = echo
+        return tick
+
+    def test_ultrasonic_distance_far_and_fault(self):
+        hw = self.make()
+        tick = self.fake_echo(0.000583)                            # 10 cm round trip
+        self.assertAlmostEqual(hw.read_distance_cm("left", clock=tick), 10.0, delta=0.3)
+        tick = self.fake_echo(0.01)                                # longer than ~60 cm
+        self.assertEqual(hw.read_distance_cm("left", clock=tick), FAR_CM)
+        tick = self.fake_echo(None)                                # no echo at all
+        self.assertIsNone(hw.read_distance_cm("left", clock=tick))
 
 
 if __name__ == "__main__":

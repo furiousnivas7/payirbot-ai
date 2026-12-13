@@ -1,24 +1,23 @@
 """
-PayirBot - hardware interface for robot.py, and a MOCK implementation.
+PayirBot - hardware for robot.py: the real Raspberry Pi (lgpio) and a MOCK.
 
-robot.py only talks to hardware through the methods below, so the whole
-robot runs on a Mac with MockHardware (no GPIO, nothing moves):
+robot.py only talks to hardware through these methods:
 
-    poll(now)                 called once per control-loop pass (the mock
-                              simulator advances here; real hardware: no-op)
-    read_ir()                 5 bools, True = that sensor sees the line
-                              (polarity already applied), S1 = leftmost
-    read_distance_cm(side)    "left"/"right": latest distance in cm, or None
-                              if the reading is invalid (timeout, no echo)
-    set_motors(left, right)   -1.0..1.0 each (negative = backwards)
+    poll(now)                 once per control-loop pass (mock simulator; real: no-op)
+    read_ir()                 5 bools, True = that sensor sees the line, S1 = leftmost
+    read_distance_cm(side)    "left"/"right": distance in cm; FAR_CM if nothing is in
+                              range; None if the sensor did not answer (fault)
+    set_motors(left, right)   each -1.0..1.0 (negative = backwards) or BRAKE
     set_standby(enabled)      TB6612 STBY: False = LOW = driver disabled
-    set_servo(angle)          -90..+90 degrees, or None = stop the signal
+    stop_now()                motors 0, direction pins LOW, STBY LOW (any thread)
+    set_servo(angle)          -90 (full left) .. +90 (full right), or None = signal off
     capture()                 one camera photo as a PIL image
-    close()                   motors 0, STBY LOW, servo signal off
+    close()                   stop everything and release the GPIO lines
 
-The real Raspberry Pi implementation (gpiozero) is NOT written yet: it waits
-for the electrical checks (ECHO voltage dividers, IR output voltage, STBY
-pull-down) and the Pi diagnostics.
+LgpioHardware is the hand-tested lgpio script's hardware code: 5 kHz motor
+PWM, a 45 % minimum duty so the TT motors never stall, an 80 % kick-start
+for 45 ms from standstill, TB6612 short brake, the MG945 servo on
+600/1500/2400 us, and HC-SR04 timing with short timeouts.
 """
 
 import glob
@@ -26,18 +25,249 @@ import math
 import os
 import random
 import threading
+import time
+from dataclasses import dataclass
 
 from PIL import Image
 
 from config import PROJECT_ROOT
+from line_follower import BRAKE
+from robot_pins import PINS
 
 SIDES = ("left", "right")
+FAR_CM = 999.0                 # "nothing within range" (counts as clear, unlike None)
 
 
+def _check_wheel(value):
+    if value != BRAKE and not -1.0 <= value <= 1.0:
+        raise ValueError(f"motor speed out of range: {value}")
+
+
+# ── real hardware ─────────────────────────────────────────────────────────
+@dataclass
+class LgpioConfig:
+    gpiochip: int = 0                    # Raspberry Pi 4: gpiochip0
+    motor_pwm_hz: int = 5000             # 5 kHz silent switching
+    min_run_duty: float = 45.0           # any non-zero speed runs at least this duty (%)
+    kick_duty: float = 80.0              # brief pulse when starting from standstill
+    kick_s: float = 0.045
+    invert_left: bool = True             # "calibrated left polarity": the script drives AIN1=BCM24, AIN2=BCM23
+    invert_right: bool = False
+    line_active_low: bool = True         # IR pin reads 0 on black tape
+    servo_hz: int = 50
+    servo_left_us: int = 2400            # full left (180 deg)
+    servo_centre_us: int = 1500          # straight ahead
+    servo_right_us: int = 600            # full right (0 deg)
+    echo_start_timeout_s: float = 0.010
+    echo_max_s: float = 0.0035           # ~60 cm; a longer echo = nothing in range
+    camera_index: int = 0
+    camera_warmup_frames: int = 5
+
+
+class LgpioHardware:
+    """The real robot. Claims every pin at start-up; fails cleanly if one is busy."""
+
+    def __init__(self, config=None, lgpio_module=None):
+        self.config = config or LgpioConfig()
+        if lgpio_module is None:
+            try:
+                import lgpio as lgpio_module          # only imported for the real robot
+            except ImportError as error:
+                raise RuntimeError("lgpio is not installed (on the Pi: pip install lgpio, "
+                                   "or sudo apt install python3-lgpio)") from error
+        self.lg = lgpio_module
+        self._lock = threading.RLock()
+        self.left = self.right = 0.0
+        self.standby_enabled = False
+        self.servo_angle = None
+        self._last = {}                    # pwm pin -> (in1, in2, duty): skip redundant writes
+        self._claimed = []
+        self.chip = None
+
+        cfg = self.config
+        p = PINS
+        left = (p["AIN2"], p["AIN1"]) if cfg.invert_left else (p["AIN1"], p["AIN2"])
+        right = (p["BIN2"], p["BIN1"]) if cfg.invert_right else (p["BIN1"], p["BIN2"])
+        self.channels = {"left": (p["PWMA"],) + left, "right": (p["PWMB"],) + right}
+        self.ir_pins = [p[f"IR_S{i}"] for i in range(1, 6)]
+        self.ultrasonic = {"left": (p["US_LEFT_TRIG"], p["US_LEFT_ECHO"]),
+                           "right": (p["US_RIGHT_TRIG"], p["US_RIGHT_ECHO"])}
+        outputs = [p["STBY"], p["PWMA"], p["AIN1"], p["AIN2"], p["PWMB"], p["BIN1"], p["BIN2"], p["SERVO"],
+                   p["US_LEFT_TRIG"], p["US_RIGHT_TRIG"]]
+        inputs = self.ir_pins + [p["US_LEFT_ECHO"], p["US_RIGHT_ECHO"]]
+
+        self.chip = self.lg.gpiochip_open(cfg.gpiochip)
+        try:
+            for pin in outputs:                       # STBY first, everything LOW
+                self.lg.gpio_claim_output(self.chip, pin, 0)
+                self._claimed.append(pin)
+            for pin in inputs:
+                self.lg.gpio_claim_input(self.chip, pin)
+                self._claimed.append(pin)
+        except Exception as error:
+            self._release()
+            raise RuntimeError(f"could not claim GPIO (is another robot script running?): {error}") from error
+
+    # ── motors ──
+    def _channel(self, side, speed):
+        pwm, in1, in2 = self.channels[side]
+        cfg = self.config
+        if speed == BRAKE:
+            state = (1, 1, 100)
+        elif speed > 0:
+            state = (1, 0, max(cfg.min_run_duty, min(100.0, speed * 100.0)))
+        elif speed < 0:
+            state = (0, 1, max(cfg.min_run_duty, min(100.0, -speed * 100.0)))
+        else:
+            state = (0, 0, 0)
+        if self._last.get(pwm) == state:
+            return                                     # do not restart the PWM cycle
+        self._last[pwm] = state
+        self.lg.gpio_write(self.chip, in1, state[0])
+        self.lg.gpio_write(self.chip, in2, state[1])
+        self.lg.tx_pwm(self.chip, pwm, cfg.motor_pwm_hz, state[2])
+
+    def set_motors(self, left, right):
+        _check_wheel(left)
+        _check_wheel(right)
+        if left == 0 and right == 0:
+            self.stop_now(keep_standby=True)
+            return
+        with self._lock:
+            from_standstill = self.left in (0, BRAKE) and self.right in (0, BRAKE)
+        if from_standstill:
+            kick = lambda s: s if s in (0, BRAKE) else math.copysign(self.config.kick_duty / 100.0, s)
+            with self._lock:
+                self._channel("left", kick(left))
+                self._channel("right", kick(right))
+                self.left, self.right = left, right
+            time.sleep(self.config.kick_s)              # outside the lock: stop_now() is never delayed
+            with self._lock:
+                if self.left != left or self.right != right:
+                    return                              # stopped (or changed) during the kick
+        with self._lock:
+            self._channel("left", left)
+            self._channel("right", right)
+            self.left, self.right = left, right
+
+    def set_standby(self, enabled):
+        with self._lock:
+            self.lg.gpio_write(self.chip, PINS["STBY"], 1 if enabled else 0)
+            self.standby_enabled = bool(enabled)
+
+    def stop_now(self, keep_standby=False):
+        with self._lock:
+            for pwm, in1, in2 in self.channels.values():
+                self.lg.tx_pwm(self.chip, pwm, self.config.motor_pwm_hz, 0)
+                self.lg.gpio_write(self.chip, in1, 0)
+                self.lg.gpio_write(self.chip, in2, 0)
+            self._last.clear()
+            self.left = self.right = 0.0
+            if not keep_standby:
+                self.lg.gpio_write(self.chip, PINS["STBY"], 0)
+                self.standby_enabled = False
+
+    @property
+    def moving(self):
+        return self.standby_enabled and any(w not in (0, BRAKE) for w in (self.left, self.right))
+
+    # ── servo ──
+    def servo_pulse_us(self, angle):
+        cfg = self.config
+        if angle <= 0:   # left half: centre -> full left
+            return int(round(cfg.servo_centre_us + (cfg.servo_left_us - cfg.servo_centre_us) * (-angle / 90.0)))
+        return int(round(cfg.servo_centre_us + (cfg.servo_right_us - cfg.servo_centre_us) * (angle / 90.0)))
+
+    def set_servo(self, angle):
+        with self._lock:
+            if angle is None:
+                self.lg.tx_servo(self.chip, PINS["SERVO"], 0)        # signal off: no idle buzz
+            else:
+                if not -90.0 <= angle <= 90.0:
+                    raise ValueError(f"servo angle out of range: {angle}")
+                pulse = max(500, min(2500, self.servo_pulse_us(angle)))
+                self.lg.tx_servo(self.chip, PINS["SERVO"], pulse, self.config.servo_hz)
+            self.servo_angle = angle
+
+    # ── sensors ──
+    def poll(self, now):
+        pass
+
+    def read_ir(self):
+        raw = [self.lg.gpio_read(self.chip, pin) for pin in self.ir_pins]
+        return tuple((value == 0) if self.config.line_active_low else (value == 1) for value in raw)
+
+    def read_distance_cm(self, side, clock=time.perf_counter):
+        """HC-SR04: cm, FAR_CM if nothing within ~60 cm, None if the sensor did not answer."""
+        trig, echo = self.ultrasonic[side]
+        cfg = self.config
+        lg, chip = self.lg, self.chip
+        lg.gpio_write(chip, trig, 0)
+        time.sleep(0.000005)
+        lg.gpio_write(chip, trig, 1)
+        time.sleep(0.00001)
+        lg.gpio_write(chip, trig, 0)
+
+        deadline = clock() + cfg.echo_start_timeout_s
+        while lg.gpio_read(chip, echo) == 0:
+            if clock() > deadline:
+                return None                            # no echo pulse at all: fault / wiring
+        start = clock()
+        deadline = start + cfg.echo_max_s
+        while lg.gpio_read(chip, echo) == 1:
+            if clock() > deadline:
+                return FAR_CM                          # echo longer than the range we care about
+        return (clock() - start) * 34300.0 / 2.0
+
+    # ── camera ──
+    def capture(self):
+        import cv2
+        camera = cv2.VideoCapture(self.config.camera_index)
+        if not camera.isOpened():
+            raise RuntimeError(f"could not open camera {self.config.camera_index}")
+        try:
+            frame = None
+            for _ in range(self.config.camera_warmup_frames):   # first frames are often dark
+                ok, frame = camera.read()
+                if not ok:
+                    frame = None
+                time.sleep(0.1)
+        finally:
+            camera.release()
+        if frame is None:
+            raise RuntimeError("could not capture an image from the camera")
+        return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+    # ── shutdown ──
+    def _release(self):
+        for pin in self._claimed:
+            try:
+                self.lg.gpio_free(self.chip, pin)
+            except Exception:
+                pass
+        self._claimed = []
+        if self.chip is not None:
+            try:
+                self.lg.gpiochip_close(self.chip)
+            except Exception:
+                pass
+            self.chip = None
+
+    def close(self):
+        if self.chip is None:
+            return
+        try:
+            self.stop_now()
+            self.set_servo(None)
+        finally:
+            self._release()
+
+
+# ── mock ──────────────────────────────────────────────────────────────────
 class MockHardware:
     """
     Records every output; inputs come from attributes the caller sets
-    (tests), or from an attached TrackSimulator (the Mac demo).
+    (tests), or from an attached TrackSimulator (the demo).
     """
 
     def __init__(self, simulator=None, images=None):
@@ -73,11 +303,11 @@ class MockHardware:
         return self.distances[side]
 
     def set_motors(self, left, right):
-        if not (-1.0 <= left <= 1.0 and -1.0 <= right <= 1.0):
-            raise ValueError(f"motor speed out of range: {left}, {right}")
+        _check_wheel(left)
+        _check_wheel(right)
         with self._lock:
-            self.left, self.right = float(left), float(right)
-            self.motor_history.append((self.left, self.right))
+            self.left, self.right = left, right
+            self.motor_history.append((left, right))
 
     def set_standby(self, enabled):
         with self._lock:
@@ -108,7 +338,7 @@ class MockHardware:
 
     @property
     def moving(self):
-        return self.standby_enabled and (self.left != 0.0 or self.right != 0.0)
+        return self.standby_enabled and any(w not in (0, BRAKE) for w in (self.left, self.right))
 
 
 def sample_leaf_image(paths=None):
@@ -127,10 +357,9 @@ def sample_leaf_image(paths=None):
 
 class TrackSimulator:
     """
-    A very small 2D model for the Mac demo: a curvy line with a sharp bend,
-    and plants beside it every `plant_spacing_cm`, alternating left/right.
-    Not physics - just enough to exercise the PD, the pivot and the plant
-    routine end to end.
+    A very small 2D model for the demo: a curvy line with a sharp bend, and
+    plants beside it every `plant_spacing_cm`, alternating left/right.
+    Not physics - just enough to exercise the steering and the plant routine.
     """
 
     SENSOR_SPACING_CM = 1.5
@@ -157,6 +386,8 @@ class TrackSimulator:
             return
         dt = max(0.0, min(0.1, now - self._last))
         self._last = now
+        left = 0.0 if left == BRAKE else left
+        right = 0.0 if right == BRAKE else right
         forward = max(0.0, (left + right) / 2.0) * self.FULL_SPEED_CM_S
         self.s += forward * dt
         self.line_x += self.curve() * forward * dt * 0.3 - (left - right) * self.TURN_CM_S * dt
@@ -180,6 +411,6 @@ class TrackSimulator:
         side = self.plant_side()
         noise = self._rng.uniform(-0.5, 0.5)
         return {
-            "left": (6.0 + noise) if side == "left" else 80.0 + noise,
-            "right": (6.0 + noise) if side == "right" else 80.0 + noise,
+            "left": (6.0 + noise) if side == "left" else FAR_CM,
+            "right": (6.0 + noise) if side == "right" else FAR_CM,
         }

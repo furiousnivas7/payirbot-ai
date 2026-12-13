@@ -128,6 +128,42 @@ by default (`PAYIRBOT_ROBOT_BACKEND=controller`). Use
 controller socket and the ESP32 migration checklist, and `deploy/README.md`
 for running the controller as a systemd service on the Raspberry Pi.
 
+## Python robot (`src/robot.py`)
+
+`robot.py` is the one program that drives the robot: motors (TB6612FNG), the
+5-channel IR line sensor, both HC-SR04 sensors, the camera servo and the
+webcam. The dashboard talks to it over a local socket.
+
+Flow: **START** on the dashboard -> line following (the steering from the
+hand-tested lgpio script: PD on the weighted IR position, brake-turns, held
+sharp turns, timed search). A side ultrasonic reading <= 10 cm twice in a row
+= a plant: the robot stops, turns the camera (left -90 deg / right +90 deg),
+takes a photo, runs the TFLite model, saves the result (shown on the
+dashboard), turns the camera back and drives on. Each plant is scanned once
+(re-arm on a gap, or 3 s after the scan for touching pots). SCAN PLANT on the
+dashboard asks the robot for a manual scan.
+
+Safety: starts IDLE with STBY LOW; the dashboard must keep talking (stops
+2 s after it goes quiet); EMERGENCY STOP latches until RESET; a watchdog stops
+the motors if the loop stalls; Ctrl+C / SIGTERM / SSH hang-up stop the motors
+and release the GPIO. There is no front obstacle sensor.
+
+On the Raspberry Pi (two terminals; stop any other script that uses the pins):
+
+```bash
+pip install -r requirements-pi.txt          # once, in the venv (pins numpy<2 for tflite-runtime)
+python src/robot.py --hardware gpio --socket /tmp/payirbot-robot.sock
+PAYIRBOT_CONTROLLER_SOCKET=/tmp/payirbot-robot.sock streamlit run src/dashboard.py --server.port 8502
+```
+
+Without hardware (Mac or Pi, nothing moves): replace `--hardware gpio` with
+`--hardware mock --simulate`, and add `PAYIRBOT_DATA_DIR=dashboard_data/mock`
+to the dashboard command to see the mock results.
+
+Tuning lives in `src/line_follower.py` (speeds, KP/KD, turns),
+`src/plant_trigger.py` (10 cm trigger, hits, re-arm) and `src/robot_hw.py`
+(`LgpioConfig`: PWM, kick-start, motor polarity, IR polarity, servo pulses).
+
 ## Project layout
 
 Key folders and files:

@@ -47,8 +47,16 @@ def line_text(line):
     return f"{mode}, {side} ({position:+.1f})"
 
 
+FAR_CM = 999.0   # robot_hw.FAR_CM: nothing within the sensor's range
+
+
 def distance_text(cm, armed=True):
-    value = "no reading" if cm is None else f"{cm:.1f} cm"
+    if cm is None:
+        value = "no reading"
+    elif cm >= FAR_CM:
+        value = "clear"
+    else:
+        value = f"{cm:.1f} cm"
     return value if armed else f"{value} (waiting for gap)"
 
 
