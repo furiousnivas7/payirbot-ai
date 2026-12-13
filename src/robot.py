@@ -131,11 +131,16 @@ class _Job:
 
 
 class Robot:
-    def __init__(self, hw, inspect, config=None, clock=time.monotonic, background_jobs=True, log=None):
+    def __init__(self, hw, inspect, config=None, clock=time.monotonic, background_jobs=True, log=None,
+                 photo_path=None):
         """
-        hw       a robot_hw-style hardware object (MockHardware on a Mac)
-        inspect  inspect(image) -> inspection.InspectionResult (saves to the DB)
+        hw          a robot_hw-style hardware object (MockHardware on a Mac)
+        inspect     inspect(image) -> inspection.InspectionResult (saves to the DB)
+        photo_path  where every photo taken is saved (latest one only; also the
+                    unusable ones), so the dashboard can show what the camera saw
         """
+        self.photo_path = photo_path
+        self.latest_photo = None
         self.hw = hw
         self.inspect = inspect
         self.config = (config or RobotConfig()).validate()
@@ -343,9 +348,23 @@ class Robot:
 
     def _start_job(self):
         self.scan["attempt"] += 1
-        self.job = _Job(lambda: self.inspect(self.hw.capture()), self.background_jobs)
+        side, attempt = self.scan["side"], self.scan["attempt"]
+        self.job = _Job(lambda: self._photo_and_inspect(side, attempt), self.background_jobs)
         self.scan["job"] = self.job
         self.scan["phase"] = "inspecting"
+
+    def _photo_and_inspect(self, side, attempt):
+        """Runs in the scan job: take the photo, keep a copy for the dashboard, inspect it."""
+        image = self.hw.capture()
+        if self.photo_path:
+            try:
+                tmp = self.photo_path + ".tmp.jpg"
+                image.convert("RGB").save(tmp)
+                os.replace(tmp, self.photo_path)        # the dashboard never sees a half-written file
+                self.latest_photo = {"path": self.photo_path, "at": time.time(), "side": side, "attempt": attempt}
+            except OSError as error:
+                self._log(f"[PHOTO] could not save the latest photo: {error}")
+        return self.inspect(image)
 
     def _advance_scan(self, now):
         scan = self.scan
@@ -449,6 +468,9 @@ class Robot:
                 "servoAngle": getattr(hw, "servo_angle", None),
                 "controllingClient": self.controller,
                 "loopAgeMs": None if self.last_step is None else int((now - self.last_step) * 1000),
+                "latestPhoto": self.latest_photo,
+                "dataDir": os.path.dirname(self.photo_path) if self.photo_path else None,
+                "events": list(self.events)[-10:],
             }
 
     def diagnostics(self, now=None):
@@ -729,7 +751,7 @@ def main(argv=None):
             return 2
     else:
         hw = MockHardware(simulator=TrackSimulator() if args.simulate else None)
-    robot = Robot(hw, inspect, log=print)
+    robot = Robot(hw, inspect, log=print, photo_path=os.path.join(data_dir, "latest_photo.jpg"))
     try:
         server = RobotServer(robot, args.socket).start()
     except Exception:

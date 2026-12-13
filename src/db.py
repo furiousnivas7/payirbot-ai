@@ -82,9 +82,9 @@ def get_all_inspections():
     return rows
 
 
-def get_summary_stats():
+def get_summary_stats(db_path=None):
     """Returns (total_count, healthy_count, diseased_count) for the dashboard header."""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(db_path or DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT COUNT(*) FROM inspections")
     total = cursor.fetchone()[0]
@@ -95,9 +95,9 @@ def get_summary_stats():
     return total, healthy, diseased
 
 
-def get_disease_inspections():
+def get_disease_inspections(db_path=None):
     """Returns only the diseased (not healthy) inspections, most recent first."""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(db_path or DB_PATH)
     cursor = conn.cursor()
     cursor.execute("""
         SELECT plant_number, disease, confidence, image_path, timestamp
