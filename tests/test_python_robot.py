@@ -690,6 +690,7 @@ class FakeLgpio:
         self.reads = {}
         self.freed = []
         self.closed = False
+        self.servo_running = False
 
     def gpiochip_open(self, n):
         return 7
@@ -722,13 +723,97 @@ class FakeLgpio:
         self.pwm[pin] = (freq, duty)
 
     def tx_servo(self, chip, pin, pulse, freq=50):
+        if pulse == 0 and not self.servo_running:
+            raise Exception("'bad PWM micros'")      # what the real lgpio does
+        self.servo_running = pulse != 0
         self.servo.append(pulse)
 
 
+class FakeCamera:
+    """cv2.VideoCapture stand-in: a list of frame brightness values (None = read fails)."""
+
+    def __init__(self, levels, opened=True):
+        import numpy as np
+        self.np = np
+        self.levels = list(levels)
+        self.opened = opened
+        self.reads = 0
+        self.released = False
+
+    def isOpened(self):
+        return self.opened
+
+    def read(self):
+        self.reads += 1
+        level = self.levels.pop(0) if self.levels else None
+        if level is None:
+            return False, None
+        return True, self.np.full((4, 4, 3), level, dtype=self.np.uint8)
+
+    def release(self):
+        self.released = True
+
+
+class FakeCv2:
+    COLOR_BGR2RGB = 4
+
+    def __init__(self, cameras):
+        self.cameras = list(cameras)
+        self.opened = []
+
+    def VideoCapture(self, index):
+        camera = self.cameras.pop(0)
+        self.opened.append(camera)
+        return camera
+
+    def cvtColor(self, frame, code):
+        return frame
+
+
 class LgpioHardwareTest(unittest.TestCase):
-    def make(self, **config):
+    def make(self, cameras=None, **config):
         self.lg = FakeLgpio()
+        self.cv2 = FakeCv2(cameras if cameras is not None else [FakeCamera([], opened=False)])
+        sys.modules["cv2"] = self.cv2
+        self.addCleanup(self._restore_cv2)
+        config.setdefault("camera_settle_s", 0.05)
         return LgpioHardware(LgpioConfig(kick_s=0.0, **config), lgpio_module=self.lg)
+
+    @classmethod
+    def setUpClass(cls):
+        cls._real_cv2 = sys.modules.get("cv2")
+
+    def _restore_cv2(self):
+        if self._real_cv2 is None:
+            sys.modules.pop("cv2", None)
+        else:
+            sys.modules["cv2"] = self._real_cv2
+
+    def test_camera_stays_open_and_waits_for_exposure(self):
+        # Startup warm-up reads 5 dark frames and times out; the photo then keeps
+        # reading until a frame is bright enough.
+        camera = FakeCamera([3] * 5 + [None] * 200)
+        hw = self.make(cameras=[camera], camera_warmup_frames=5)
+        camera.levels = [5, 10, 17, 25, 60, 120]
+        image = hw.capture()
+        self.assertEqual(image.getpixel((0, 0)), (60, 60, 60))
+        self.assertEqual(len(self.cv2.opened), 1)                 # not reopened per photo
+        hw.close()
+        self.assertTrue(camera.released)
+
+    def test_camera_is_reopened_once_if_it_stops(self):
+        first = FakeCamera([100] * 5)                              # startup ok, then nothing
+        second = FakeCamera([100] * 10)                            # warm-up + the photo
+        hw = self.make(cameras=[first, second])
+        image = hw.capture()
+        self.assertEqual(image.getpixel((0, 0)), (100, 100, 100))
+        self.assertTrue(first.released)
+        self.assertEqual(len(self.cv2.opened), 2)
+
+    def test_camera_failure_raises(self):
+        hw = self.make(cameras=[FakeCamera([], opened=False), FakeCamera([], opened=False)])
+        with self.assertRaises(RuntimeError):
+            hw.capture()
 
     def test_claims_every_pin_low_and_starts_safe(self):
         hw = self.make()
@@ -791,6 +876,29 @@ class LgpioHardwareTest(unittest.TestCase):
         self.assertEqual(self.lg.servo[-1], 0)                     # servo signal off
         self.assertTrue(self.lg.closed)
         self.assertEqual(sorted(self.lg.freed), sorted(list(self.lg.claimed_out) + self.lg.claimed_in))
+
+    def test_close_without_servo_use_does_not_crash(self):
+        hw = self.make()                                           # the Ctrl+C crash seen on the Pi
+        hw.close()
+        self.assertTrue(self.lg.closed)
+        self.assertEqual(self.lg.servo, [])
+
+    def test_servo_off_twice_is_fine(self):
+        hw = self.make()
+        hw.set_servo(90)
+        hw.set_servo(None)
+        hw.set_servo(None)
+        hw.close()
+        self.assertEqual(self.lg.servo, [600, 0])
+
+    def test_close_releases_pins_even_if_stopping_fails(self):
+        hw = self.make()
+        def broken(*args):
+            raise Exception("bus error")
+        self.lg.tx_pwm = broken
+        hw.close()
+        self.assertTrue(self.lg.closed)
+        self.assertEqual(len(self.lg.freed), 17)
 
     def test_servo_pulses_match_the_script(self):
         hw = self.make()

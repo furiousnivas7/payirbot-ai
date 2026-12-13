@@ -61,7 +61,9 @@ class LgpioConfig:
     echo_start_timeout_s: float = 0.010
     echo_max_s: float = 0.0035           # ~60 cm; a longer echo = nothing in range
     camera_index: int = 0
-    camera_warmup_frames: int = 5
+    camera_warmup_frames: int = 5        # always read at least this many (flushes stale buffered frames)
+    camera_min_brightness: float = 40.0  # keep reading until a frame is this bright (0-255) ...
+    camera_settle_s: float = 2.0         # ... or this long has passed (auto-exposure settling)
 
 
 class LgpioHardware:
@@ -80,6 +82,9 @@ class LgpioHardware:
         self.left = self.right = 0.0
         self.standby_enabled = False
         self.servo_angle = None
+        self._servo_on = False             # lgpio refuses "servo off" when no servo signal is running
+        self._camera = None                # kept open, so auto-exposure stays settled between photos
+        self._camera_lock = threading.Lock()
         self._last = {}                    # pwm pin -> (in1, in2, duty): skip redundant writes
         self._claimed = []
         self.chip = None
@@ -107,6 +112,10 @@ class LgpioHardware:
         except Exception as error:
             self._release()
             raise RuntimeError(f"could not claim GPIO (is another robot script running?): {error}") from error
+        try:
+            self._open_camera()                       # warm up now, not during the first scan
+        except Exception:
+            self._camera = None                       # retried at the first capture()
 
     # ── motors ──
     def _channel(self, side, speed):
@@ -181,12 +190,20 @@ class LgpioHardware:
     def set_servo(self, angle):
         with self._lock:
             if angle is None:
-                self.lg.tx_servo(self.chip, PINS["SERVO"], 0)        # signal off: no idle buzz
+                # Signal off (no idle buzz). Only when a servo signal is running: lgpio
+                # answers "bad PWM micros" otherwise.
+                if self._servo_on:
+                    try:
+                        self.lg.tx_servo(self.chip, PINS["SERVO"], 0)
+                    except Exception:
+                        self.lg.gpio_write(self.chip, PINS["SERVO"], 0)
+                    self._servo_on = False
             else:
                 if not -90.0 <= angle <= 90.0:
                     raise ValueError(f"servo angle out of range: {angle}")
                 pulse = max(500, min(2500, self.servo_pulse_us(angle)))
                 self.lg.tx_servo(self.chip, PINS["SERVO"], pulse, self.config.servo_hz)
+                self._servo_on = True
             self.servo_angle = angle
 
     # ── sensors ──
@@ -220,23 +237,53 @@ class LgpioHardware:
         return (clock() - start) * 34300.0 / 2.0
 
     # ── camera ──
-    def capture(self):
+    def _open_camera(self):
         import cv2
         camera = cv2.VideoCapture(self.config.camera_index)
         if not camera.isOpened():
-            raise RuntimeError(f"could not open camera {self.config.camera_index}")
-        try:
-            frame = None
-            for _ in range(self.config.camera_warmup_frames):   # first frames are often dark
-                ok, frame = camera.read()
-                if not ok:
-                    frame = None
-                time.sleep(0.1)
-        finally:
             camera.release()
-        if frame is None:
-            raise RuntimeError("could not capture an image from the camera")
-        return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            raise RuntimeError(f"could not open camera {self.config.camera_index}")
+        self._camera = camera
+        self._read_settled()
+
+    def _read_settled(self):
+        """
+        Flush the frames the driver buffered while nobody was reading, then keep
+        reading until auto-exposure gives a bright enough frame (or time is up).
+        Returns the last good frame, or None.
+        """
+        cfg = self.config
+        deadline = time.monotonic() + cfg.camera_settle_s
+        frame, count = None, 0
+        while True:
+            ok, current = self._camera.read()
+            if ok and current is not None:
+                frame, count = current, count + 1
+                if count >= cfg.camera_warmup_frames and float(frame.mean()) >= cfg.camera_min_brightness:
+                    return frame
+            if time.monotonic() > deadline:
+                return frame
+
+    def _close_camera(self):
+        if self._camera is not None:
+            try:
+                self._camera.release()
+            except Exception:
+                pass
+            self._camera = None
+
+    def capture(self):
+        """One photo. The camera stays open between photos; it is reopened once if it stops working."""
+        import cv2
+        with self._camera_lock:
+            for _ in range(2):
+                if self._camera is None:
+                    self._open_camera()
+                frame = self._read_settled()
+                if frame is not None:
+                    return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                self._close_camera()
+        raise RuntimeError("could not capture an image from the camera")
 
     # ── shutdown ──
     def _release(self):
@@ -254,13 +301,15 @@ class LgpioHardware:
             self.chip = None
 
     def close(self):
+        """Never raises: every step runs even if an earlier one failed, and the pins are always released."""
         if self.chip is None:
             return
-        try:
-            self.stop_now()
-            self.set_servo(None)
-        finally:
-            self._release()
+        for step in (self.stop_now, lambda: self.set_servo(None), self._close_camera):
+            try:
+                step()
+            except Exception:
+                pass
+        self._release()
 
 
 # ── mock ──────────────────────────────────────────────────────────────────
