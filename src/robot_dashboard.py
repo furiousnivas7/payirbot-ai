@@ -9,7 +9,7 @@ never touches GPIO, the camera or the model: robot.py does all of that and
 saves the results; this page shows them.
 
 Shown, top to bottom:
-  connection - controls (START / STOP / EMERGENCY STOP, RESET when latched)
+  connection - controls (START / STOP; RESET only after a fault)
   live status (state, line, IR sensors, both ultrasonic distances)
   the plant being scanned now, and the latest scan with its photo
   totals and the diseased-plant history, the robot's event log
@@ -46,6 +46,14 @@ def clock(epoch):
     return datetime.fromtimestamp(epoch).strftime("%H:%M:%S") if epoch else "-"
 
 
+def show_image(column, path, caption=None):
+    """st.image filling its column, on old Streamlit (use_column_width) and new (width='stretch')."""
+    try:
+        column.image(path, caption=caption, width="stretch")       # newer Streamlit
+    except Exception:
+        column.image(path, caption=caption, use_column_width=True)  # older Streamlit (e.g. 1.24)
+
+
 def remember(outcome, success_text):
     """Show a command's result on the next run (buttons rerun the page)."""
     if outcome.ok:
@@ -79,6 +87,12 @@ with conn_col:
     else:
         st.error("🔴 Robot program not reachable")
 
+if snap.connection == "connecting":
+    # First connection attempt still running: wait for it before drawing the
+    # rest, so the page does not first show another history and then swap it.
+    time.sleep(0.3)
+    rerun()
+
 if not connected:
     st.warning(
         f"robot.py is not running (or not on this socket: `{SOCKET}`). Start it on the Raspberry Pi, "
@@ -98,24 +112,27 @@ if snap.reconnected:
 
 
 # ── controls ──────────────────────────────────────────────────────────────
-start_col, stop_col, estop_col = st.columns(3)
+start_col, stop_col = st.columns(2)
 latched = state in ("EMERGENCY_STOP", "ERROR")
-start_label = "▶️ RESUME" if state == "LINE_LOST" else "▶️ START"
-if start_col.button(start_label, use_container_width=True, disabled=not connected or latched or snap.reconnected,
+if start_col.button("▶️ START", use_container_width=True, disabled=not connected or latched or snap.reconnected,
                     help="Follow the line; scan plants on the way"):
     remember(LINK.continue_moving(), "Robot started")
     rerun()
-if stop_col.button("⏸️ STOP", use_container_width=True, disabled=not connected,
-                   help="Stop and stay stopped until START"):
-    remember(LINK.command("STOP"), "Robot stopped")
-    rerun()
-if estop_col.button("🛑 EMERGENCY STOP", type="primary", use_container_width=True,
-                    help="Stops at once on its own connection; needs RESET afterwards"):
-    outcome = LINK.emergency_stop()
-    st.session_state["notice"] = (
-        ("success", "Emergency stop CONFIRMED by the robot.") if outcome.ok else
-        ("error", f"⚠️ EMERGENCY STOP NOT CONFIRMED ({outcome.code} {outcome.message}). "
-                  "Switch off the motor power now."))
+if stop_col.button("🛑 STOP", type="primary", use_container_width=True,
+                   help="Stops the motors at once. Press START to go again."):
+    # A normal stop first. If the robot does not confirm it (the connection is
+    # busy or broken), use the emergency route on a fresh connection instead:
+    # stopping must never depend on one connection.
+    outcome = LINK.command("STOP")
+    if outcome.ok:
+        st.session_state["notice"] = ("success", "Robot stopped.")
+    else:
+        outcome = LINK.emergency_stop()
+        st.session_state["notice"] = (
+            ("success", "Robot stopped (emergency route). Press RESET, then START, to go again.")
+            if outcome.ok else
+            ("error", f"⚠️ STOP NOT CONFIRMED ({outcome.code} {outcome.message}). "
+                      "Switch off the motor power now."))
     rerun()
 
 notice = st.session_state.pop("notice", None)
@@ -167,8 +184,8 @@ if connected and status:
     photo = status.get("latestPhoto")
     with photo_col:
         if photo and os.path.exists(photo["path"]):
-            st.image(photo["path"], use_column_width=True,
-                     caption=f"{photo['side']} side · {clock(photo['at'])} · photo {photo['attempt']}")
+            show_image(st, photo["path"],
+                       caption=f"{photo['side']} side · {clock(photo['at'])} · photo {photo['attempt']}")
         else:
             st.caption("No photo taken yet.")
     with result_col:
@@ -207,7 +224,7 @@ if not records:
 for plant_number, disease, confidence, image_path, timestamp in records[:20]:
     img_col, text_col = st.columns([1, 5])
     if os.path.exists(image_path):
-        img_col.image(image_path, use_column_width=True)
+        show_image(img_col, image_path)
     text_col.markdown(f"**Plant {plant_number}** · ⚠️ {disease}")
     text_col.caption(f"{confidence * 100:.0f}% confidence · {timestamp}")
 if len(records) > 20:
