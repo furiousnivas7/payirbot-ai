@@ -500,6 +500,29 @@ class RobotTest(unittest.TestCase):
         self.assertEqual(self.r.state, "EMERGENCY_STOP")
         self.assertFalse(self.hw.moving)
 
+    def test_every_photo_is_saved_for_the_dashboard(self):
+        photo_dir = tempfile.mkdtemp(prefix="pr-photo-")
+        self.addCleanup(shutil.rmtree, photo_dir, True)
+        path = os.path.join(photo_dir, "latest_photo.jpg")
+
+        def dark(image):
+            return InspectionResult("", 0.0, False, rejected_reason="too dark")
+
+        self.make(inspect=dark)
+        self.r.photo_path = path
+        self.r.scan_plant("right", "c", now=0.0)
+        self.run_for(2.0)
+        self.assertTrue(os.path.exists(path))                     # saved although it was unusable
+        photo = self.r.status(now=self.t)["latestPhoto"]
+        self.assertEqual((photo["path"], photo["side"], photo["attempt"]), (path, "right", 3))
+        self.assertFalse(os.path.exists(path + ".tmp.jpg"))
+
+    def test_status_lists_recent_events(self):
+        self.make()
+        self.r.start("c", now=0.0)
+        events = self.r.status(now=0.0)["events"]
+        self.assertEqual([e["type"] for e in events], ["STARTED", "LINE_FOLLOWING"])
+
     def test_shutdown_leaves_hardware_safe(self):
         self.make()
         self.r.start("c", now=0.0)

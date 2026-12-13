@@ -153,12 +153,16 @@ On the Raspberry Pi (two terminals; stop any other script that uses the pins):
 ```bash
 pip install -r requirements-pi.txt          # once, in the venv (pins numpy<2 for tflite-runtime)
 python src/robot.py --hardware gpio --socket /tmp/payirbot-robot.sock
-PAYIRBOT_CONTROLLER_SOCKET=/tmp/payirbot-robot.sock streamlit run src/dashboard.py --server.port 8502
+PAYIRBOT_CONTROLLER_SOCKET=/tmp/payirbot-robot.sock streamlit run src/robot_dashboard.py --server.port 8502
 ```
 
+`src/robot_dashboard.py` is the robot page: START / STOP / EMERGENCY STOP,
+live line and ultrasonic status, the latest camera photo with its result, and
+the diseased-plant history. It reads results from wherever robot.py saves
+them. The older `src/dashboard.py` still works (upload testing, old modes).
+
 Without hardware (Mac or Pi, nothing moves): replace `--hardware gpio` with
-`--hardware mock --simulate`, and add `PAYIRBOT_DATA_DIR=dashboard_data/mock`
-to the dashboard command to see the mock results.
+`--hardware mock --simulate`.
 
 Tuning lives in `src/line_follower.py` (speeds, KP/KD, turns),
 `src/plant_trigger.py` (10 cm trigger, hits, re-arm) and `src/robot_hw.py`
