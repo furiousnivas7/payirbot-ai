@@ -51,6 +51,9 @@ RESULTS_DIR = os.path.join(PROJECT_ROOT, "results")
 IMG_HEIGHT = 224
 IMG_WIDTH = 224
 IMG_SIZE = (IMG_HEIGHT, IMG_WIDTH)
+
+# Inspections below this model confidence are not saved (dashboard and robot.py)
+MIN_CONFIDENCE = 0.70
 CHANNELS = 3
 
 BATCH_SIZE = 32

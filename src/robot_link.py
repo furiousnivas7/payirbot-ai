@@ -231,9 +231,10 @@ class RobotLink:
                                   "not connected to the controller (reconnecting)", None, None, time.time())
         return None
 
-    def command(self, command):
+    def command(self, command, **fields):
         """
-        Send STATUS / START / STOP / RESUME / RESET on the shared connection.
+        Send STATUS / START / STOP / RESUME / RESET (or robot.py's SCAN_PLANT,
+        with side=...) on the shared connection.
         START and RESUME are refused while the link is down or not
         acknowledged after a reconnect. Use emergency_stop() for E-stops.
         """
@@ -245,7 +246,8 @@ class RobotLink:
                 if refusal is not None:
                     return self._record(refusal)
             try:
-                fields = {"mode": "LINE_FOLLOW"} if command == "START" else {}
+                if command == "START":
+                    fields = {"mode": "LINE_FOLLOW", **fields}
                 response = self._client.request(command, **fields)
             except ControllerUnavailable as error:
                 return self._record(CommandOutcome(False, command, "UNAVAILABLE", str(error), None, None, time.time()))

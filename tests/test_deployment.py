@@ -350,6 +350,34 @@ class CheckScriptTest(unittest.TestCase):
         finally:
             box.close()
 
+    def test_hardware_diagnostics_are_read_only(self):
+        import re
+        with open(os.path.join(DEPLOY, "check_pi.sh")) as f:
+            code = [line for line in f.read().splitlines() if not line.lstrip().startswith("#")]
+        text = "\n".join(code)
+        # Commands that claim, drive or reconfigure GPIO / PWM / overlays:
+        # gpioget would switch an output line to an input.
+        for word in ("gpioset", "gpioget", "gpiomon", "pinctrl set", "raspi-gpio set", "/export", "unexport",
+                     "tee ", "modprobe", "raspi-config"):
+            self.assertNotIn(word, text)
+        self.assertIsNone(re.search(r">\s*/sys/", text))                   # no sysfs writes
+        self.assertIsNone(re.search(r">\s*/dev/(?!null\b)", text))        # only /dev/null redirects
+        self.assertIsNone(re.search(r"\bdtoverlay\s+(?!-l\b)", text))     # only "dtoverlay -l" (list)
+        for line in code:
+            if "/dev/watchdog" in line:                                    # opening it can arm it
+                self.assertTrue(line.strip().startswith("ls -l /dev/watchdog"), line)
+        self.assertIn("pinctrl get", text)
+        self.assertIn("raspi-gpio get", text)
+
+    def test_diagnosed_pins_match_the_controller_pin_map(self):
+        import re
+        with open(os.path.join(ROOT, "pi_controller", "include", "payirbot", "PinMap.h")) as f:
+            pin_map = re.findall(r"\{PinRole::\w+,\s*(\d+),", f.read())
+        with open(os.path.join(DEPLOY, "check_pi.sh")) as f:
+            pins = re.search(r'^PINS="([0-9 ]+)"', f.read(), re.M).group(1).split()
+        self.assertEqual(len(pin_map), 17)
+        self.assertEqual(sorted(pins, key=int), sorted(pin_map, key=int))
+
     def test_check_script_sends_only_status(self):
         with open(os.path.join(DEPLOY, "check_pi.sh")) as f:
             text = f.read()

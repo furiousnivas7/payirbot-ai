@@ -44,6 +44,8 @@ except ImportError:
 # never claim GPIO pins that the C++ controller owns.
 from auto_scan import AutoScanner, INFER_LOCK, SCAN_LOCK
 from inspection import record_inspection, scan_plant
+import plant_model
+import robot_status_view
 from robot_backend import create_robot_backend
 from config import (
     TFLITE_MODEL_PATH,
@@ -73,7 +75,7 @@ CAMERA_WARMUP_FRAMES = 5   # first webcam frames are often dark/blurry
 
 # Below this softmax confidence the result is shown as "uncertain" and not saved.
 # Note: this does not detect non-leaf images; a wrong image can still score high.
-MIN_CONFIDENCE = 0.70
+from config import MIN_CONFIDENCE  # 0.70, shared with robot.py
 
 
 st.set_page_config(page_title="PayirBot 2.0 Dashboard", page_icon="🌱", layout="wide")
@@ -225,42 +227,10 @@ def load_image_from_url(url: str) -> Image.Image:
 
 def predict(interpreter, image: Image.Image):
     """
-    Preprocess a PIL image the same way as training (MobileNetV2: [-1, 1])
-    and run TFLite inference. Returns (label, confidence).
+    Preprocess a PIL image the same way as training and run TFLite inference.
+    Returns (label, confidence). Shared with robot.py via plant_model.py.
     """
-    input_details = interpreter.get_input_details()[0]
-    output_details = interpreter.get_output_details()[0]
-
-    model_classes = int(output_details["shape"][-1])
-    if model_classes != len(CLASS_NAMES):
-        raise RuntimeError(
-            f"The model has {model_classes} outputs but config.py lists "
-            f"{len(CLASS_NAMES)} classes. Retrain / convert the model, or use the "
-            "matching config.py - otherwise the disease names would be wrong."
-        )
-
-    # Bilinear resize, like training (Keras); Pillow's default (bicubic) cost ~1 point
-    img = np.array(image.convert("RGB").resize(IMG_SIZE, Image.BILINEAR), dtype=np.float32)
-    img = img / 127.5 - 1.0
-
-    # Quantized-input models expect integers
-    if input_details["dtype"] != np.float32:
-        scale, zero_point = input_details["quantization"]
-        info = np.iinfo(input_details["dtype"])
-        img = np.clip(np.round(img / scale + zero_point), info.min, info.max)
-        img = img.astype(input_details["dtype"])
-
-    with INFER_LOCK:   # the auto-scan thread may use the interpreter too
-        interpreter.set_tensor(input_details["index"], np.expand_dims(img, axis=0))
-        interpreter.invoke()
-        output = interpreter.get_tensor(output_details["index"])[0]
-
-    if output_details["dtype"] != np.float32:
-        scale, zero_point = output_details["quantization"]
-        output = (output.astype(np.float32) - zero_point) * scale
-
-    index = int(np.argmax(output))
-    return CLASS_NAMES[index], float(output[index])
+    return plant_model.predict(interpreter, image, lock=INFER_LOCK)
 
 
 # ============================================================
@@ -412,25 +382,10 @@ def render_controller_panel(link):
     if not status:
         return
 
-    safety = status.get("safety", {})
-    motors = status.get("motors", {})
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("State", state or "-")
-    c2.metric("Movement permitted", "yes" if status.get("movementPermitted") else "no")
-    c3.metric("Clear scans", f"{safety.get('consecutiveClearScans', 0)}/{safety.get('requiredClearScans', 3)}")
-    scan_age = safety.get("scanAgeMs")
-    c4.metric("Obstacle scan age", "none yet" if scan_age is None else f"{scan_age} ms",
-              help="Must be fresh (<= 500 ms) for the robot to move.")
-    st.caption(
-        f"Reason: {status.get('stateReason', '')} · safety {safety.get('state', '-')} "
-        f"({'fresh' if safety.get('scanFresh') else 'STALE'} scans"
-        f"{', obstacle latched' if safety.get('obstacleLatched') else ''}"
-        f"{', sensor fault latched' if safety.get('faultLatched') else ''}; "
-        f"threshold {safety.get('obstacleThresholdCm', '-')} cm) · motors L {motors.get('leftSpeed', 0):.2f} / "
-        f"R {motors.get('rightSpeed', 0):.2f} · motor power "
-        f"{'LOCKED (STBY LOW)' if motors.get('powerLocked') else 'enabled'} · controlling client "
-        f"{status.get('controllingClient')}"
-    )
+    if robot_status_view.is_python_robot(status):
+        render_python_robot_status(status)
+    else:
+        render_cpp_controller_status(status)
 
     if state in ("EMERGENCY_STOP", "ERROR"):
         st.error(f"Robot is latched in {state}. It stays stopped until RESET, then needs START.")
@@ -453,6 +408,70 @@ def render_controller_panel(link):
                 st.json(data)
             else:
                 st.error(f"Diagnostics unavailable: {data}")
+
+
+def render_python_robot_status(status):
+    """robot.py: line, ultrasonic distances, the scan in progress, latest plant."""
+    view = robot_status_view
+    line = status.get("line") or {}
+    plant = status.get("plant") or {}
+    motors = status.get("motors") or {}
+
+    # Plain text, not st.metric: metric boxes cut long values off.
+    cells = [
+        ("State", view.state_label(status.get("state"))),
+        ("Line", view.line_text(line)),
+        ("Left ultrasonic", view.distance_text(plant.get("leftCm"), plant.get("leftArmed", True))),
+        ("Right ultrasonic", view.distance_text(plant.get("rightCm"), plant.get("rightArmed", True))),
+    ]
+    for column, (label, value) in zip(st.columns(4), cells):
+        column.caption(label)
+        column.markdown(f"#### {value}")
+
+    st.markdown(f"**IR sensors** (S1 left → S5 right): `{view.ir_pattern(line.get('sensors'))}`")
+
+    scanning = view.scan_text(plant.get("scanning"))
+    if scanning:
+        st.info(f"📷 {scanning}")
+    elif plant.get("pending"):
+        st.info(f"📷 Plant detected on the {', '.join(plant['pending'])} side - scanning next")
+
+    level, text = view.result_summary(plant.get("lastResult"))
+    st.markdown(f"**Latest plant** · {plant.get('scansDone', 0)} inspected this run")
+    {"success": st.success, "error": st.error, "warning": st.warning}.get(level, st.caption)(text)
+
+    servo = status.get("servoAngle")
+    st.caption(
+        f"{status.get('stateReason', '')} · motors L {motors.get('leftSpeed', 0):+.2f} / "
+        f"R {motors.get('rightSpeed', 0):+.2f} · STBY {'HIGH (driver on)' if motors.get('standby') else 'LOW (driver off)'}"
+        f" · camera servo {'off' if servo is None else f'{servo:+.0f}°'} · plant trigger ≤ "
+        f"{plant.get('triggerCm', '-')} cm · controlling client {status.get('controllingClient')}"
+    )
+    st.caption("⚠️ No front obstacle sensor: the robot does not stop for things in front of it.")
+
+
+def render_cpp_controller_status(status):
+    """The C++ controller's safety view (obstacle scans, movement permission)."""
+    state = status.get("state")
+    safety = status.get("safety", {})
+    motors = status.get("motors", {})
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("State", state or "-")
+    c2.metric("Movement permitted", "yes" if status.get("movementPermitted") else "no")
+    c3.metric("Clear scans", f"{safety.get('consecutiveClearScans', 0)}/{safety.get('requiredClearScans', 3)}")
+    scan_age = safety.get("scanAgeMs")
+    c4.metric("Obstacle scan age", "none yet" if scan_age is None else f"{scan_age} ms",
+              help="Must be fresh (<= 500 ms) for the robot to move.")
+    st.caption(
+        f"Reason: {status.get('stateReason', '')} · safety {safety.get('state', '-')} "
+        f"({'fresh' if safety.get('scanFresh') else 'STALE'} scans"
+        f"{', obstacle latched' if safety.get('obstacleLatched') else ''}"
+        f"{', sensor fault latched' if safety.get('faultLatched') else ''}; "
+        f"threshold {safety.get('obstacleThresholdCm', '-')} cm) · motors L {motors.get('leftSpeed', 0):.2f} / "
+        f"R {motors.get('rightSpeed', 0):.2f} · motor power "
+        f"{'LOCKED (STBY LOW)' if motors.get('powerLocked') else 'enabled'} · controlling client "
+        f"{status.get('controllingClient')}"
+    )
 
 
 # ============================================================
@@ -555,7 +574,12 @@ scanner = get_auto_scanner()
 auto_on = False
 
 if scanner is None:
-    if ROBOT.mode == "controller":
+    if ROBOT.mode == "controller" and robot_status_view.is_python_robot(LINK.snapshot().status):
+        st.info(
+            "Auto-scan runs inside robot.py: when a side ultrasonic sees a plant, the robot stops, turns the "
+            "camera, inspects the plant and drives on. Results appear in the robot panel above and below."
+        )
+    elif ROBOT.mode == "controller":
         st.info(
             "Auto-scan is unavailable: plant detection is not configured. The C++ controller has no "
             "plant-detection event yet (obstacle detection is not used for this). Use SCAN PLANT below."
@@ -630,7 +654,20 @@ with st.expander("🛠 Manual controls (testing / emergency)", expanded=not auto
         else:
             st.error(robot_unavailable_message())
 
-    if c_scan.button(
+    python_robot = LINK is not None and robot_status_view.is_python_robot(LINK.snapshot().status)
+    if python_robot:
+        # robot.py owns the camera: ask it to scan. The dashboard never opens the camera.
+        scan_side = c_scan.radio("Camera side", ["left", "centre", "right"], index=1, horizontal=True,
+                                 key="scan_side")
+        if c_scan.button("📷 SCAN PLANT", type="primary"):
+            outcome = LINK.command("SCAN_PLANT", side=scan_side)
+            if outcome.ok:
+                st.info(f"📷 robot.py is scanning the {scan_side} side: it stops, turns the camera, takes the "
+                        "photo, then carries on with what it was doing (an idle robot stays idle). The result "
+                        "appears in the robot panel above.")
+            else:
+                st.error(f"Scan refused: {outcome.code} {outcome.message}")
+    elif c_scan.button(
         "📷 SCAN PLANT", type="primary", disabled=auto_on
     ):
         def show_and_inspect(captured):
