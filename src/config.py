@@ -54,6 +54,10 @@ IMG_SIZE = (IMG_HEIGHT, IMG_WIDTH)
 
 # Inspections below this model confidence are not saved (dashboard and robot.py)
 MIN_CONFIDENCE = 0.70
+
+# USB webcam (dashboard and robot.py)
+CAMERA_INDEX = 0
+CAMERA_WARMUP_FRAMES = 5   # first webcam frames are often dark/blurry
 CHANNELS = 3
 
 BATCH_SIZE = 32

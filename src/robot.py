@@ -2,7 +2,8 @@
 PayirBot - the Python robot program. It is the ONLY program that touches the
 robot hardware (motors, IR, ultrasonic, servo, camera).
 
-    python3 src/robot.py --hardware mock --simulate      # Mac demo, nothing moves
+    python3 src/robot.py --hardware mock --simulate      # demo, nothing moves
+    python3 src/robot.py --hardware gpio                 # the real robot (lgpio)
 
 Flow:
   IDLE --START--> LINE_FOLLOWING
@@ -15,7 +16,8 @@ Flow:
      quality check + TFLite model -> saved to SQLite (the dashboard shows it)
      -> servo back to 0 -> LINE_FOLLOWING again.
      A plant on each side: left first, then right.
-  LINE_LOST       line not found for lost_timeout_s; RESUME continues.
+  LINE_LOST       no line for longer than lost_grace_s (after the follower's
+                  own search); RESUME continues.
   EMERGENCY_STOP  latched; only RESET (-> IDLE) clears it.
   ERROR           latched (camera/model failure, control loop stall, a
                   hardware exception); only RESET clears it.
@@ -56,7 +58,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
-from line_follower import LineFollower, LineFollowerConfig
+from line_follower import BRAKE, LineFollower, LineFollowerConfig
 from plant_trigger import PlantTriggerConfig, SideTrigger
 
 PROTOCOL_VERSION = 1
@@ -71,11 +73,12 @@ MAX_LINE_BYTES = 4096
 @dataclass
 class RobotConfig:
     loop_hz: float = 100.0
-    ultrasonic_interval_s: float = 0.06    # one new reading per side this often
+    ultrasonic_interval_s: float = 0.02    # one reading this often, left and right in turn
+    lost_grace_s: float = 0.3              # line gone this long (after the search) -> LINE_LOST
     servo_left_deg: float = -90.0
     servo_right_deg: float = 90.0
     servo_centre_deg: float = 0.0
-    servo_settle_s: float = 0.6            # servo travel + camera shake
+    servo_settle_s: float = 0.65           # MG945 travel + camera shake
     scan_attempts: int = 3                 # photos per plant if unusable / uncertain
     client_timeout_s: float = 2.0
     stall_timeout_s: float = 0.25
@@ -83,7 +86,7 @@ class RobotConfig:
     plant: PlantTriggerConfig = field(default_factory=PlantTriggerConfig)
 
     def validate(self):
-        if self.loop_hz <= 0 or self.ultrasonic_interval_s <= 0:
+        if self.loop_hz <= 0 or self.ultrasonic_interval_s <= 0 or self.lost_grace_s < 0:
             raise ValueError("loop_hz and ultrasonic_interval_s must be > 0")
         for name in ("servo_left_deg", "servo_right_deg", "servo_centre_deg"):
             if not -90.0 <= getattr(self, name) <= 90.0:
@@ -153,6 +156,8 @@ class Robot:
         self.last_line = None
         self.last_distances = {"left": None, "right": None}
         self.last_us_sample = None
+        self.next_us_side = 0                   # left and right sensors take turns (no crosstalk)
+        self.lost_since = None
         self.last_result = None
         self.scans_done = 0
         self.events = collections.deque(maxlen=30)
@@ -171,7 +176,8 @@ class Robot:
         self._log(f"[{kind}] {detail}")
 
     def _drive(self, left, right):
-        self.hw.set_standby(True)
+        if not self.hw.standby_enabled:
+            self.hw.set_standby(True)
         self.hw.set_motors(left, right)
 
     def _halt(self, state, reason):
@@ -224,6 +230,7 @@ class Robot:
 
     def _go(self, client, now, command):
         now = self._now(now)
+        self.lost_since = None
         self.controller = client
         if client is not None:
             self.activity[client] = now
@@ -293,9 +300,14 @@ class Robot:
                 command = self.follower.update(self.hw.read_ir(), now)
                 self.last_line = command
                 if command.mode == "lost":
-                    self._halt("LINE_LOST", f"line not found for {self.config.line.lost_timeout_s:.1f} s; "
-                                            "RESUME to continue")
+                    # Stop at once; give up only if the line stays gone (a flicker is not the end).
+                    self.hw.set_motors(0.0, 0.0)
+                    if self.lost_since is None:
+                        self.lost_since = now
+                    elif now - self.lost_since > self.config.lost_grace_s:
+                        self._halt("LINE_LOST", "no black line under the sensors; RESUME to continue")
                     return
+                self.lost_since = None
                 self._drive(command.left, command.right)
             elif self.state == "SCANNING_PLANT":
                 self._advance_scan(now)
@@ -304,16 +316,17 @@ class Robot:
         if self.last_us_sample is not None and now - self.last_us_sample < self.config.ultrasonic_interval_s:
             return
         self.last_us_sample = now
-        for side in ("left", "right"):
-            distance = self.hw.read_distance_cm(side)
-            self.last_distances[side] = distance
-            driving = self.state == "LINE_FOLLOWING" or (
-                self.scan is not None and self.scan["then"] == "LINE_FOLLOWING")
-            if driving and self.triggers[side].update(distance):
-                scanning = self.scan["side"] if self.scan else None
-                if side not in self.pending and side != scanning:
-                    self.pending.append(side)
-                    self._event("PLANT_DETECTED", f"{side} side, {distance:.1f} cm")
+        side = ("left", "right")[self.next_us_side]
+        self.next_us_side ^= 1
+        distance = self.hw.read_distance_cm(side)
+        self.last_distances[side] = distance
+        driving = self.state == "LINE_FOLLOWING" or (
+            self.scan is not None and self.scan["then"] == "LINE_FOLLOWING")
+        if driving and self.triggers[side].update(distance, now):
+            scanning = self.scan["side"] if self.scan else None
+            if side not in self.pending and side != scanning:
+                self.pending.append(side)
+                self._event("PLANT_DETECTED", f"{side} side, {distance:.1f} cm")
 
     def _begin_scan(self, side, now, then="LINE_FOLLOWING", manual=False):
         """then: the state to return to afterwards (automatic scans: LINE_FOLLOWING)."""
@@ -376,6 +389,8 @@ class Robot:
             self.hw.set_servo(None)
             then = scan["then"]
             self.scan = None
+            if scan["side"] in self.triggers and not scan["manual"]:
+                self.triggers[scan["side"]].start_cooldown(now)
             if then == "LINE_FOLLOWING":
                 if self.pending:
                     self._begin_scan(self.pending.popleft(), now)
@@ -408,8 +423,10 @@ class Robot:
                 "stateReason": self.reason,
                 "movementPermitted": self.state not in LATCHED_STATES,
                 "motors": {
-                    "leftSpeed": getattr(hw, "left", 0.0),
-                    "rightSpeed": getattr(hw, "right", 0.0),
+                    "leftSpeed": _speed(getattr(hw, "left", 0.0)),
+                    "rightSpeed": _speed(getattr(hw, "right", 0.0)),
+                    "leftBrake": getattr(hw, "left", 0.0) == BRAKE,
+                    "rightBrake": getattr(hw, "right", 0.0) == BRAKE,
                     "standby": bool(getattr(hw, "standby_enabled", False)),
                     "powerLocked": not getattr(hw, "standby_enabled", False),
                 },
@@ -438,6 +455,10 @@ class Robot:
         with self._lock:
             return {"status": self.status(now), "config": _config_dict(self.config),
                     "recentEvents": list(self.events)}
+
+
+def _speed(value):
+    return 0.0 if value == BRAKE else float(value)
 
 
 def _config_dict(config):
@@ -673,34 +694,47 @@ def make_inspector(mode, data_dir, log=print):
 def main(argv=None):
     import config
     import db
-    from robot_hw import MockHardware, TrackSimulator
+    from robot_hw import LgpioConfig, LgpioHardware, MockHardware, TrackSimulator
 
     parser = argparse.ArgumentParser(description="PayirBot Python robot (owns all robot hardware).")
     parser.add_argument("--hardware", choices=("mock", "gpio"), default="mock",
-                        help="mock: fake pins, nothing moves (default). gpio: the real Pi (not written yet).")
+                        help="mock: fake pins, nothing moves (default). gpio: the real robot (lgpio).")
+    parser.add_argument("--gpiochip", type=int, default=0, help="gpio only: GPIO chip number (Pi 4: 0)")
     parser.add_argument("--simulate", action="store_true", help="mock only: a simulated track with plants")
     parser.add_argument("--socket", default=config.CONTROLLER_SOCKET_PATH, help="Unix socket for the dashboard")
     parser.add_argument("--inspect", choices=("model", "fake"), default="model",
                         help="model: the real TFLite model (default). fake: always 'healthy', no TensorFlow needed.")
     parser.add_argument("--data-dir", default=None,
-                        help="where results are saved (default: dashboard_data/mock in mock mode)")
+                        help="where results are saved (default: dashboard_data, or dashboard_data/mock "
+                             "in mock mode)")
     args = parser.parse_args(argv)
 
-    if args.hardware == "gpio":
-        print("The real GPIO backend is not written yet. It waits for the electrical checks "
-              "(ECHO voltage dividers, IR output voltage, STBY pull-down) and the Pi diagnostics.",
-              file=sys.stderr)
+    if args.hardware == "gpio" and args.simulate:
+        print("--simulate only works with --hardware mock.", file=sys.stderr)
         return 2
     if config.ROBOT_BACKEND == "legacy_esp32":
         print("PAYIRBOT_ROBOT_BACKEND=legacy_esp32: the old ESP32 tools own the pins; refusing to start.",
               file=sys.stderr)
         return 2
 
-    data_dir = args.data_dir or os.environ.get("PAYIRBOT_DATA_DIR") or os.path.join(db.DATA_DIR, "mock")
-    hw = MockHardware(simulator=TrackSimulator() if args.simulate else None)
-    inspect = make_inspector(args.inspect, data_dir)
+    default_dir = db.DATA_DIR if args.hardware == "gpio" else os.path.join(db.DATA_DIR, "mock")
+    data_dir = args.data_dir or os.environ.get("PAYIRBOT_DATA_DIR") or default_dir
+    inspect = make_inspector(args.inspect, data_dir)      # load the model before claiming GPIO
+    if args.hardware == "gpio":
+        try:
+            hw = LgpioHardware(LgpioConfig(gpiochip=args.gpiochip, camera_index=config.CAMERA_INDEX,
+                                           camera_warmup_frames=config.CAMERA_WARMUP_FRAMES))
+        except RuntimeError as error:
+            print(f"Cannot start the real robot: {error}", file=sys.stderr)
+            return 2
+    else:
+        hw = MockHardware(simulator=TrackSimulator() if args.simulate else None)
     robot = Robot(hw, inspect, log=print)
-    server = RobotServer(robot, args.socket).start()
+    try:
+        server = RobotServer(robot, args.socket).start()
+    except Exception:
+        hw.close()
+        raise
     print(f"PayirBot robot ({args.hardware}{', simulated track' if args.simulate else ''}) listening on "
           f"{args.socket}. IDLE - motors off until START. Ctrl+C to quit.")
 
@@ -709,16 +743,20 @@ def main(argv=None):
     # an ignored SIGINT, and then KeyboardInterrupt would never arrive.
     signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
     signal.signal(signal.SIGINT, lambda *_: stop_event.set())
+    signal.signal(signal.SIGHUP, lambda *_: stop_event.set())     # SSH session closed
     try:
         run_loop(robot, stop_event)
     except KeyboardInterrupt:
         pass
     finally:
         stop_event.set()
-        robot.emergency_stop("shutdown")
-        server.close()
-        hw.close()
-        print("Stopped: motors 0, STBY LOW, servo signal off.")
+        try:
+            robot.emergency_stop("shutdown")
+        finally:
+            server.close()
+            hw.close()
+        print("Stopped: motors 0, STBY LOW, servo signal off" +
+              (", GPIO released." if args.hardware == "gpio" else "."))
     return 0
 
 

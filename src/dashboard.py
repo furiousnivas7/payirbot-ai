@@ -70,8 +70,7 @@ from db import (
 
 CLASS_METRICS_JSON_PATH = os.path.join(RESULTS_DIR, "class_metrics.json")
 
-CAMERA_INDEX = 0
-CAMERA_WARMUP_FRAMES = 5   # first webcam frames are often dark/blurry
+from config import CAMERA_INDEX, CAMERA_WARMUP_FRAMES  # shared with robot.py
 
 # Below this softmax confidence the result is shown as "uncertain" and not saved.
 # Note: this does not detect non-leaf images; a wrong image can still score high.

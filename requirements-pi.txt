@@ -1,10 +1,14 @@
-# Raspberry Pi inference/dashboard only (no training stack).
+# Raspberry Pi inference/dashboard/robot only (no training stack).
 # Do not install requirements.txt on the Pi (it pins macOS TensorFlow).
 tflite-runtime
-numpy
+# tflite-runtime is built against NumPy 1.x; NumPy 2 makes the model fail to load.
+numpy<2
+# Newer OpenCV and pandas (used by Streamlit) require NumPy 2.
+opencv-python-headless<4.11
+pandas<3
 Pillow
 streamlit
+lgpio
 gpiozero
 evdev
-opencv-python-headless
 requests
