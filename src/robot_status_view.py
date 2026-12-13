@@ -1,0 +1,76 @@
+"""
+PayirBot - turn robot.py's STATUS into text for the dashboard (no Streamlit,
+so it can be tested). The C++ controller's status has no "robot" field;
+robot.py's has "robot": "python".
+"""
+
+STATE_LABELS = {
+    "IDLE": "⏸️ Idle - press START",
+    "LINE_FOLLOWING": "🟢 Following the line",
+    "SCANNING_PLANT": "📷 Scanning a plant",
+    "LINE_LOST": "⚠️ Line lost - press RESUME",
+    "EMERGENCY_STOP": "🛑 Emergency stop",
+    "ERROR": "❌ Error - check and RESET",
+}
+
+SCAN_PHASES = {
+    "turning": "turning the camera",
+    "inspecting": "taking the photo and analysing",
+    "centering": "turning the camera back",
+}
+
+
+def is_python_robot(status):
+    return bool(status) and status.get("robot") == "python"
+
+
+def state_label(state):
+    return STATE_LABELS.get(state, state or "-")
+
+
+def ir_pattern(sensors):
+    """[False, True, True, False, False] -> '○ ● ● ○ ○' (S1 = left)."""
+    if not sensors:
+        return "-"
+    return " ".join("●" if on else "○" for on in sensors)
+
+
+def line_text(line):
+    if not line:
+        return "-"
+    mode = {"follow": "following", "pivot": "pivot turn", "search": "searching", "lost": "lost"}.get(
+        line.get("mode"), line.get("mode", "-"))
+    position = line.get("position")
+    if position is None:
+        return mode
+    side = "centre" if position == 0 else ("left" if position < 0 else "right")
+    return f"{mode}, {side} ({position:+.1f})"
+
+
+def distance_text(cm, armed=True):
+    value = "no reading" if cm is None else f"{cm:.1f} cm"
+    return value if armed else f"{value} (waiting for gap)"
+
+
+def scan_text(scanning):
+    if not scanning:
+        return None
+    phase = SCAN_PHASES.get(scanning.get("phase"), scanning.get("phase", ""))
+    attempt = scanning.get("attempt") or 0
+    extra = f", photo {attempt}" if scanning.get("phase") == "inspecting" and attempt > 1 else ""
+    what = "Manual scan" if scanning.get("manual") else "Plant"
+    return f"{what} on the {scanning.get('side', '?')} side: {phase}{extra}"
+
+
+def result_summary(result):
+    """(level, text) for the latest plant result; level is success | warning | error | None."""
+    if not result:
+        return None, "No plant scanned yet."
+    where = f"{result.get('side', '?')} side" + (", manual scan" if result.get("manual") else "")
+    if result.get("accepted"):
+        disease = result.get("disease") or result.get("label") or "?"
+        confidence = (result.get("confidence") or 0) * 100
+        level = "success" if "healthy" in disease.lower() else "error"
+        return level, f"Plant {result.get('plant_number')} ({where}): {disease}, {confidence:.0f}% confidence"
+    reason = result.get("rejected_reason") or f"uncertain ({(result.get('confidence') or 0) * 100:.0f}%)"
+    return "warning", f"Plant ({where}) not inspected after {result.get('attempt')} photo(s): {reason}"

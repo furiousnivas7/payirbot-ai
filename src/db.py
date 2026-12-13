@@ -11,16 +11,20 @@ from datetime import datetime
 
 from config import PROJECT_ROOT
 
-DB_PATH = os.path.join(PROJECT_ROOT, "dashboard_data", "payirbot.db")
-IMAGES_DIR = os.path.join(PROJECT_ROOT, "dashboard_data", "captured_images")
+# PAYIRBOT_DATA_DIR points the dashboard at another data folder, e.g. the
+# mock robot's results: PAYIRBOT_DATA_DIR=dashboard_data/mock
+DATA_DIR = os.environ.get("PAYIRBOT_DATA_DIR") or os.path.join(PROJECT_ROOT, "dashboard_data")
+DB_PATH = os.path.join(DATA_DIR, "payirbot.db")
+IMAGES_DIR = os.path.join(DATA_DIR, "captured_images")
 
 
-def init_db():
+def init_db(db_path=None, images_dir=None):
     """Create the database and inspections table if they don't exist yet."""
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    os.makedirs(IMAGES_DIR, exist_ok=True)
+    db_path = db_path or DB_PATH
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    os.makedirs(images_dir or IMAGES_DIR, exist_ok=True)
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS inspections (
@@ -36,9 +40,9 @@ def init_db():
     conn.close()
 
 
-def get_next_plant_number():
+def get_next_plant_number(db_path=None):
     """Returns the next sequential plant number for a new inspection."""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(db_path or DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT MAX(plant_number) FROM inspections")
     result = cursor.fetchone()[0]
@@ -46,9 +50,9 @@ def get_next_plant_number():
     return (result or 0) + 1
 
 
-def save_inspection(plant_number, disease, confidence, image_path):
+def save_inspection(plant_number, disease, confidence, image_path, db_path=None):
     """Insert a new inspection record into the database."""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(db_path or DB_PATH)
     cursor = conn.cursor()
     cursor.execute("""
         INSERT INTO inspections (plant_number, disease, confidence, image_path, timestamp)
