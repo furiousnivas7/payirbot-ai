@@ -314,16 +314,37 @@ class RobotTest(unittest.TestCase):
         self.assertEqual(self.r.state, "LINE_FOLLOWING")
         self.assertIn("PLANT_NOT_INSPECTED", [e["type"] for e in self.r.events])
 
-    def test_camera_failure_is_a_latched_error(self):
+    def test_camera_failure_is_reported_and_the_robot_drives_on(self):
         self.make()
         self.hw.capture_error = RuntimeError("camera unplugged")
         self.r.start("c", now=0.0)
         self.hw.distances["left"] = 6.0
-        self.run_for(1.5)
-        self.assertEqual(self.r.state, "ERROR")
+        self.run_for(0.3)
+        self.hw.distances["left"] = 50.0
+        self.run_for(3.0)
+        self.assertEqual(self.r.state, "LINE_FOLLOWING")      # no ERROR, no RESET needed
+        self.assertTrue(self.hw.moving)
+        events = [e for e in self.r.events if e["type"] == "CAMERA_PROBLEM"]
+        self.assertEqual(len(events), 1)
+        self.assertIn("camera unplugged", events[0]["detail"])
+        self.assertTrue(self.r.last_result["rejected_reason"].startswith("Camera problem"))
+        self.assertEqual(self.r.last_result["attempt"], 3)    # retook before giving up
+        self.assertIn(0.0, self.hw.servo_history)             # camera back to the centre
+        self.assertIsNone(self.hw.servo_angle)
+
+    def test_scan_cut_short_turns_the_camera_back_to_the_centre(self):
+        self.make()
+        self.r.start("c", now=0.0)
+        self.hw.distances["right"] = 6.0
+        self.run_for(0.3)
+        self.assertEqual(self.r.state, "SCANNING_PLANT")
+        self.assertEqual(self.hw.servo_angle, 90.0)
+        self.r.stop("c")
+        self.assertEqual(self.hw.servo_angle, 0.0)            # centred at once
+        self.run_for(1.0)
+        self.assertIsNone(self.hw.servo_angle)                # then signal off (no buzz)
+        self.assertEqual(self.r.state, "IDLE")
         self.assertFalse(self.hw.moving)
-        self.assertIn("camera unplugged", self.r.reason)
-        self.assertFalse(self.r.start("c", now=self.t).ok)
 
     def test_stop_during_scan_does_not_resume(self):
         self.make()

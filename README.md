@@ -163,9 +163,9 @@ PAYIRBOT_CONTROLLER_SOCKET=/tmp/payirbot-robot.sock streamlit run src/robot_dash
 ```
 
 `src/robot_dashboard.py` is the robot page: START and STOP,
-live line and ultrasonic status, the latest camera photo with its result, and
-the diseased-plant history. It reads results from wherever robot.py saves
-them. The older `src/dashboard.py` still works (upload testing, old modes).
+live line and ultrasonic status, the latest camera photo with its result,
+a pop-up for each scan (plant inspected, not a plant, camera problem) and the
+totals. It reads results from wherever robot.py saves them. The older `src/dashboard.py` still works (upload testing, old modes).
 
 Without hardware (Mac or Pi, nothing moves): replace `--hardware gpio` with
 `--hardware mock --simulate`.
