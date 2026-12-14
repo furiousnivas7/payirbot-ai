@@ -80,6 +80,11 @@ class RobotConfig:
     loop_hz: float = 100.0
     ultrasonic_interval_s: float = 0.02    # one reading this often, left and right in turn
     lost_grace_s: float = 0.3              # line gone this long (after the search) -> LINE_LOST
+    # All five IR sensors on "black" this long -> stop (IDLE). Lifted off the
+    # floor, nothing reflects and every sensor reads black, which would
+    # otherwise look like "line in the centre, drive on". A cross line is
+    # passed in well under this time. 0 = off.
+    all_black_stop_s: float = 0.25
     # LINE_LOST: carry on by itself once the line is seen again under the sensors
     # for this many control steps in a row. 0 (default) = the end of the line is
     # the end: stay stopped until START. Only ever while the dashboard that
@@ -102,7 +107,7 @@ class RobotConfig:
     plant: PlantTriggerConfig = field(default_factory=PlantTriggerConfig)
 
     def validate(self):
-        if self.loop_hz <= 0 or self.ultrasonic_interval_s <= 0 or self.lost_grace_s < 0:
+        if self.loop_hz <= 0 or self.ultrasonic_interval_s <= 0 or self.lost_grace_s < 0 or self.all_black_stop_s < 0:
             raise ValueError("loop_hz and ultrasonic_interval_s must be > 0")
         if self.auto_resume_steps < 0:
             raise ValueError("auto_resume_steps must be >= 0")
@@ -184,6 +189,7 @@ class Robot:
         self.last_us_sample = None
         self.next_us_side = 0                   # left and right sensors take turns (no crosstalk)
         self.lost_since = None
+        self.all_black_since = None
         self.line_seen_steps = 0
         self.servo_off_at = None                # camera centred after a cut-short scan: signal off then
         self.last_result = None
@@ -267,6 +273,7 @@ class Robot:
     def _go(self, client, now, command):
         now = self._now(now)
         self.lost_since = None
+        self.all_black_since = None
         self.controller = client
         if client is not None:
             self.activity[client] = now
@@ -340,7 +347,13 @@ class Robot:
                 if self.pending:
                     self._begin_scan(self.pending.popleft(), now)
                     return
-                command = self.follower.update(self.hw.read_ir(), now)
+                ir = tuple(bool(s) for s in self.hw.read_ir())
+                if self._all_black_too_long(ir, now):
+                    self.last_line = None
+                    self._halt("IDLE", "all 5 IR sensors see black (robot lifted?); "
+                                       "stopped - put it on the line and press START")
+                    return
+                command = self.follower.update(ir, now)
                 self.last_line = command
                 if command.mode == "lost":
                     # Stop at once; give up only if the line stays gone (a flicker is not the end).
@@ -355,6 +368,15 @@ class Robot:
                 self._drive(command.left, command.right)
             elif self.state == "SCANNING_PLANT":
                 self._advance_scan(now)
+
+    def _all_black_too_long(self, ir, now):
+        limit = self.config.all_black_stop_s
+        if limit <= 0 or not all(ir):
+            self.all_black_since = None
+            return False
+        if self.all_black_since is None:
+            self.all_black_since = now
+        return now - self.all_black_since > limit
 
     def _maybe_auto_resume(self, now):
         """
@@ -376,7 +398,7 @@ class Robot:
             return
         if self.line_seen_steps >= steps:
             self.line_seen_steps = 0
-            self.lost_since = None
+            self.lost_since = None; self.all_black_since = None
             self.follower.reset()
             self.state = "LINE_FOLLOWING"
             self.reason = "line found again; line following"
@@ -520,7 +542,7 @@ class Robot:
                     self._begin_scan(self.pending.popleft(), now)
                     return
                 self.follower.resume(now)        # keep the line side: search if it moved
-                self.lost_since = None
+                self.lost_since = None; self.all_black_since = None
                 self.reason = "plant scan finished; line following"
             else:
                 self.reason = f"manual scan finished; back to {then}"
