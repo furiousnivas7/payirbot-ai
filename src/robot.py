@@ -856,6 +856,11 @@ def main(argv=None):
     parser.add_argument("--hardware", choices=("mock", "gpio"), default="mock",
                         help="mock: fake pins, nothing moves (default). gpio: the real robot (lgpio).")
     parser.add_argument("--gpiochip", type=int, default=0, help="gpio only: GPIO chip number (Pi 4: 0)")
+    parser.add_argument("--ir-black", choices=("low", "high"), default="low",
+                        help="gpio only: the IR pin value on the black line (low = 0, the default; "
+                             "use high if the dashboard shows no line while the robot is on it)")
+    parser.add_argument("--ir-test", action="store_true",
+                        help="show the raw IR sensor values live and exit (nothing moves)")
     parser.add_argument("--camera", type=int, default=None,
                         help="gpio only: webcam number N of /dev/videoN (default: find it)")
     parser.add_argument("--simulate", action="store_true", help="mock only: a simulated track with plants")
@@ -866,6 +871,15 @@ def main(argv=None):
                         help="where results are saved (default: dashboard_data, or dashboard_data/mock "
                              "in mock mode)")
     args = parser.parse_args(argv)
+
+    if args.ir_test:
+        from robot_hw import ir_sensor_test
+        try:
+            ir_sensor_test(args.gpiochip)
+        except Exception as error:
+            print(f"IR test failed: {error} (stop robot.py first: it holds the pins)", file=sys.stderr)
+            return 2
+        return 0
 
     if args.hardware == "gpio" and args.simulate:
         print("--simulate only works with --hardware mock.", file=sys.stderr)
@@ -881,13 +895,17 @@ def main(argv=None):
     if args.hardware == "gpio":
         try:
             hw = LgpioHardware(LgpioConfig(gpiochip=args.gpiochip, camera_index=args.camera,
-                                           camera_warmup_frames=config.CAMERA_WARMUP_FRAMES))
+                                           camera_warmup_frames=config.CAMERA_WARMUP_FRAMES,
+                                           line_active_low=(args.ir_black == "low")))
         except RuntimeError as error:
             print(f"Cannot start the real robot: {error}", file=sys.stderr)
             return 2
     else:
         hw = MockHardware(simulator=TrackSimulator() if args.simulate else None)
     if args.hardware == "gpio":
+        print(f"IR sensors: the black line reads {args.ir_black.upper()} "
+              f"({'0' if args.ir_black == 'low' else '1'}); if the dashboard shows no line while the robot "
+              f"is on it, restart with --ir-black {'high' if args.ir_black == 'low' else 'low'}")
         if hw.camera_index is not None:
             print(f"camera: webcam /dev/video{hw.camera_index}")
         else:

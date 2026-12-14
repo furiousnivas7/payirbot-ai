@@ -170,6 +170,10 @@ totals. It reads results from wherever robot.py saves them. The older `src/dashb
 Without hardware (Mac or Pi, nothing moves): replace `--hardware gpio` with
 `--hardware mock --simulate`.
 
+IR sensor check: stop robot.py, then `python src/robot.py --ir-test` shows the
+raw S1..S5 pin values live (nothing moves). If the black line reads 1, start
+the robot with `--ir-black high` (the default `low` means black reads 0).
+
 The webcam is found by itself (the first `/dev/videoN` with N < 10 that gives a
 picture; robot.py prints which one at start-up). To force one, add `--camera N`.
 Scan pace (slow camera turn, pause before the photo, how long the result stays
