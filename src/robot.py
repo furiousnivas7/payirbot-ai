@@ -58,6 +58,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+import leaf_check
 from line_follower import BRAKE, LineFollower, LineFollowerConfig
 from plant_trigger import PlantTriggerConfig, SideTrigger
 
@@ -75,6 +76,11 @@ class RobotConfig:
     loop_hz: float = 100.0
     ultrasonic_interval_s: float = 0.02    # one reading this often, left and right in turn
     lost_grace_s: float = 0.3              # line gone this long (after the search) -> LINE_LOST
+    # LINE_LOST: carry on by itself once the line is seen again under the sensors
+    # for this many control steps in a row. 0 (default) = the end of the line is
+    # the end: stay stopped until START. Only ever while the dashboard that
+    # started the robot is still connected.
+    auto_resume_steps: int = 0
     servo_left_deg: float = -90.0
     servo_right_deg: float = 90.0
     servo_centre_deg: float = 0.0
@@ -88,6 +94,8 @@ class RobotConfig:
     def validate(self):
         if self.loop_hz <= 0 or self.ultrasonic_interval_s <= 0 or self.lost_grace_s < 0:
             raise ValueError("loop_hz and ultrasonic_interval_s must be > 0")
+        if self.auto_resume_steps < 0:
+            raise ValueError("auto_resume_steps must be >= 0")
         for name in ("servo_left_deg", "servo_right_deg", "servo_centre_deg"):
             if not -90.0 <= getattr(self, name) <= 90.0:
                 raise ValueError(f"{name} must be within -90..90")
@@ -163,6 +171,7 @@ class Robot:
         self.last_us_sample = None
         self.next_us_side = 0                   # left and right sensors take turns (no crosstalk)
         self.lost_since = None
+        self.line_seen_steps = 0
         self.last_result = None
         self.scans_done = 0
         self.events = collections.deque(maxlen=30)
@@ -197,8 +206,8 @@ class Robot:
                     pass
             self.scan = None
             self.pending.clear()
-            if state not in MOVING_STATES:
-                self.controller = None
+            if state not in MOVING_STATES and state != "LINE_LOST":
+                self.controller = None      # LINE_LOST keeps it: it may carry on by itself
             self.state = state
             self.reason = reason
             self._event(state, reason)
@@ -216,6 +225,8 @@ class Robot:
             self.activity.pop(client, None)
             if client == self.controller and self.state in MOVING_STATES:
                 self._halt("IDLE", "the controlling client disconnected; robot stopped")
+            elif client == self.controller and self.state == "LINE_LOST":
+                self.controller = None      # nobody watching: it will not carry on by itself
 
     def start(self, client=None, now=None):
         with self._lock:
@@ -298,6 +309,8 @@ class Robot:
                     return
 
             self._sample_ultrasonic(now)
+            if self.state == "LINE_LOST":
+                self._maybe_auto_resume(now)
             if self.state == "LINE_FOLLOWING":
                 if self.pending:
                     self._begin_scan(self.pending.popleft(), now)
@@ -310,12 +323,32 @@ class Robot:
                     if self.lost_since is None:
                         self.lost_since = now
                     elif now - self.lost_since > self.config.lost_grace_s:
-                        self._halt("LINE_LOST", "no black line under the sensors; RESUME to continue")
+                        self._halt("LINE_LOST", "end of the line (no black line under the sensors); "
+                                                "stopped - press START to go again")
                     return
                 self.lost_since = None
                 self._drive(command.left, command.right)
             elif self.state == "SCANNING_PLANT":
                 self._advance_scan(now)
+
+    def _maybe_auto_resume(self, now):
+        """LINE_LOST -> LINE_FOLLOWING once the line is steadily back under the sensors."""
+        steps = self.config.auto_resume_steps
+        last = self.activity.get(self.controller) if self.controller is not None else None
+        if steps <= 0 or last is None or now - last > self.config.client_timeout_s:
+            self.line_seen_steps = 0
+            return
+        if any(self.hw.read_ir()):
+            self.line_seen_steps += 1
+        else:
+            self.line_seen_steps = 0
+        if self.line_seen_steps >= steps:
+            self.line_seen_steps = 0
+            self.lost_since = None
+            self.follower.reset()
+            self.state = "LINE_FOLLOWING"
+            self.reason = "line found again; line following"
+            self._event("LINE_FOLLOWING", self.reason)
 
     def _sample_ultrasonic(self, now):
         if self.last_us_sample is not None and now - self.last_us_sample < self.config.ultrasonic_interval_s:
@@ -386,16 +419,20 @@ class Robot:
                                 "attempt": scan["attempt"],
                                 "accepted": result.accepted, "disease": result.disease_name,
                                 "label": result.label, "confidence": result.confidence,
-                                "plant_number": result.plant_number, "rejected_reason": result.rejected_reason}
+                                "plant_number": result.plant_number, "rejected_reason": result.rejected_reason,
+                                "repeat_of": result.repeat_of}
             if result.accepted:
                 self.scans_done += 1
+                again = " (same photo as before: past result)" if result.repeat_of else ""
                 self._event("PLANT_INSPECTED", f"plant {result.plant_number} ({scan['side']}): "
-                                               f"{result.disease_name} {result.confidence * 100:.0f}%")
+                                               f"{result.disease_name} {result.confidence * 100:.0f}%{again}")
             elif scan["attempt"] < self.config.scan_attempts:
                 why = result.rejected_reason or f"uncertain ({result.confidence * 100:.0f}%)"
                 self._event("RETAKE", f"{scan['side']} photo {scan['attempt']}: {why}")
                 self._start_job()
                 return
+            elif leaf_check.is_not_plant(result.rejected_reason):
+                self._event("NOT_A_PLANT", f"{scan['side']} side: {result.rejected_reason}; moving on")
             else:
                 self._event("PLANT_NOT_INSPECTED", f"{scan['side']} side: no usable result after "
                                                    f"{scan['attempt']} photos; moving on")
@@ -414,7 +451,8 @@ class Robot:
                 if self.pending:
                     self._begin_scan(self.pending.popleft(), now)
                     return
-                self.follower.reset()
+                self.follower.resume(now)        # keep the line side: search if it moved
+                self.lost_since = None
                 self.reason = "plant scan finished; line following"
             else:
                 self.reason = f"manual scan finished; back to {then}"
@@ -692,7 +730,7 @@ def make_inspector(mode, data_dir, log=print):
     """inspect(image) -> InspectionResult; saves accepted results to data_dir."""
     import db
     from config import MIN_CONFIDENCE, TFLITE_MODEL_PATH
-    from inspection import record_inspection
+    from inspection import InspectionResult, check_image_quality, record_inspection
 
     db_path = os.path.join(data_dir, "payirbot.db")
     images_dir = os.path.join(data_dir, "captured_images")
@@ -707,9 +745,30 @@ def make_inspector(mode, data_dir, log=print):
     log(f"inspection: {'TFLite model' if mode == 'model' else 'fake (always healthy)'}; results saved to {db_path}")
 
     def inspect(image):
-        return record_inspection(image, predict, MIN_CONFIDENCE, images_dir,
-                                 lambda: db.get_next_plant_number(db_path),
-                                 lambda *row: db.save_inspection(*row, db_path=db_path))
+        # 1. a usable photo (not dark / blank), 2. a plant leaf in it,
+        # 3. not a photo we already have, 4. the model.
+        # The leaf check goes first: a dark wooden post is "not a plant", not "too dark".
+        quality = check_image_quality(image)
+        not_plant = leaf_check.leaf_problem(image)
+        if not_plant:
+            if quality:
+                not_plant += f" (also: {quality})"
+            return InspectionResult("", 0.0, accepted=False, rejected_reason=not_plant)
+        if quality:
+            return InspectionResult("", 0.0, accepted=False, rejected_reason=quality)
+        fingerprint = leaf_check.image_hash(image)
+        past = db.find_same_photo(fingerprint, leaf_check.SAME_PHOTO_MAX_BITS, db_path)
+        if past:
+            plant_number, disease, confidence, _path, _when = past
+            return InspectionResult(disease, confidence, accepted=True, disease_name=disease,
+                                    is_healthy="healthy" in disease.lower(), plant_number=plant_number,
+                                    repeat_of=plant_number)
+        result = record_inspection(image, predict, MIN_CONFIDENCE, images_dir,
+                                   lambda: db.get_next_plant_number(db_path),
+                                   lambda *row: db.save_inspection(*row, db_path=db_path))
+        if result.accepted:
+            db.set_image_hash(result.plant_number, fingerprint, db_path)
+        return result
     return inspect
 
 

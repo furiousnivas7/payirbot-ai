@@ -52,6 +52,8 @@ class InspectionResult:
     plant_number: Optional[int] = None
     # Set when the photo itself was unusable; the model was not run.
     rejected_reason: Optional[str] = None
+    # Set when the photo matched an earlier inspection: its result was reused.
+    repeat_of: Optional[int] = None
 
 
 def record_inspection(

@@ -94,6 +94,17 @@ class LineFollower:
         self._lost_since = None
         self._turn_dir = 0             # committed sharp turn: -1 left, +1 right
 
+    def resume(self, now):
+        """
+        Continue after a pause (a plant scan): forget the old speeds, but keep
+        which side the line was last seen on, so that if it is not under the
+        sensors now the robot searches that way instead of giving up.
+        """
+        self._prev_error = None
+        self._lost_since = None
+        if self._last_side != 0:
+            self._last_side_time = now
+
     def _command(self, left_pct, right_pct, mode, error, sensors):
         return LineCommand(_fraction(left_pct), _fraction(right_pct), mode, error, sensors)
 

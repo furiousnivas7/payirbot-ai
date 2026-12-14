@@ -138,13 +138,19 @@ Flow: **START** on the dashboard -> line following (the steering from the
 hand-tested lgpio script: PD on the weighted IR position, brake-turns, held
 sharp turns, timed search). A side ultrasonic reading <= 10 cm twice in a row
 = a plant: the robot stops, turns the camera (left -90 deg / right +90 deg),
-takes a photo, runs the TFLite model, saves the result (shown on the
-dashboard), turns the camera back and drives on. Each plant is scanned once
+takes a photo, checks it (not dark, and enough leaf colour - a wall or a
+hand is rejected without running the model; `src/leaf_check.py`), reuses the
+past result if the same photo is already in the database, otherwise runs the
+TFLite model and saves the result (shown on the dashboard), turns the camera
+back and drives on by itself. If the line is not under the sensors after a
+scan it turns toward where it last was; if the line is lost it waits and
+carries on by itself as soon as the line is back under the sensors. Each plant is scanned once
 (re-arm on a gap, or 3 s after the scan for touching pots). SCAN PLANT on the
 dashboard asks the robot for a manual scan.
 
 Safety: starts IDLE with STBY LOW; the dashboard must keep talking (stops
-2 s after it goes quiet); EMERGENCY STOP latches until RESET; a watchdog stops
+2 s after it goes quiet); STOP stops at once (falling back to the emergency
+route on its own connection if the normal stop is not confirmed); a watchdog stops
 the motors if the loop stalls; Ctrl+C / SIGTERM / SSH hang-up stop the motors
 and release the GPIO. There is no front obstacle sensor.
 
@@ -156,7 +162,7 @@ python src/robot.py --hardware gpio --socket /tmp/payirbot-robot.sock
 PAYIRBOT_CONTROLLER_SOCKET=/tmp/payirbot-robot.sock streamlit run src/robot_dashboard.py --server.port 8502
 ```
 
-`src/robot_dashboard.py` is the robot page: START / STOP / EMERGENCY STOP,
+`src/robot_dashboard.py` is the robot page: START and STOP,
 live line and ultrasonic status, the latest camera photo with its result, and
 the diseased-plant history. It reads results from wherever robot.py saves
 them. The older `src/dashboard.py` still works (upload testing, old modes).
