@@ -48,6 +48,7 @@ import argparse
 import collections
 import itertools
 import json
+import math
 import os
 import signal
 import socket
@@ -65,6 +66,7 @@ from plant_trigger import PlantTriggerConfig, SideTrigger
 
 PROTOCOL_VERSION = 1
 CAMERA_PROBLEM = "Camera problem"
+READY_STEPS = 10       # LINE_LOST: the line steadily under the sensors this many steps -> IDLE (ready)
 MOVING_STATES = ("LINE_FOLLOWING", "SCANNING_PLANT")
 LATCHED_STATES = ("EMERGENCY_STOP", "ERROR")
 COMMANDS = ("STATUS", "DIAGNOSTICS", "START", "STOP", "RESUME", "EMERGENCY_STOP", "RESET", "SCAN_PLANT")
@@ -87,6 +89,12 @@ class RobotConfig:
     servo_right_deg: float = 90.0
     servo_centre_deg: float = 0.0
     servo_settle_s: float = 0.65           # MG945 travel + camera shake
+    # Scan pace (so people can follow it): the camera turns at this speed
+    # (0 = jump straight there), waits before the photo, and the result stays
+    # on the dashboard this long before the camera turns back.
+    servo_speed_deg_s: float = 60.0        # 90 deg in 1.5 s
+    pause_before_photo_s: float = 1.0
+    show_result_s: float = 3.0
     scan_attempts: int = 3                 # photos per plant if unusable / uncertain
     client_timeout_s: float = 2.0
     stall_timeout_s: float = 0.25
@@ -101,6 +109,8 @@ class RobotConfig:
         for name in ("servo_left_deg", "servo_right_deg", "servo_centre_deg"):
             if not -90.0 <= getattr(self, name) <= 90.0:
                 raise ValueError(f"{name} must be within -90..90")
+        if min(self.servo_speed_deg_s, self.pause_before_photo_s, self.show_result_s) < 0:
+            raise ValueError("servo_speed_deg_s, pause_before_photo_s and show_result_s must be >= 0")
         if self.servo_settle_s < 0 or self.scan_attempts < 1:
             raise ValueError("servo_settle_s must be >= 0 and scan_attempts >= 1")
         if self.client_timeout_s <= 0 or self.stall_timeout_s <= 0:
@@ -169,6 +179,7 @@ class Robot:
         self.controller = None                  # client id that may keep the robot moving
         self.activity = {}                      # client id -> last request time
         self.last_line = None
+        self.live_ir = None                     # IR read while stopped (status shows it live)
         self.last_distances = {"left": None, "right": None}
         self.last_us_sample = None
         self.next_us_side = 0                   # left and right sensors take turns (no crosstalk)
@@ -321,6 +332,8 @@ class Robot:
                     return
 
             self._sample_ultrasonic(now)
+            if self.state not in ("LINE_FOLLOWING", "SCANNING_PLANT"):
+                self.live_ir = tuple(bool(s) for s in self.hw.read_ir())   # shown live while stopped
             if self.state == "LINE_LOST":
                 self._maybe_auto_resume(now)
             if self.state == "LINE_FOLLOWING":
@@ -344,16 +357,23 @@ class Robot:
                 self._advance_scan(now)
 
     def _maybe_auto_resume(self, now):
-        """LINE_LOST -> LINE_FOLLOWING once the line is steadily back under the sensors."""
-        steps = self.config.auto_resume_steps
-        last = self.activity.get(self.controller) if self.controller is not None else None
-        if steps <= 0 or last is None or now - last > self.config.client_timeout_s:
-            self.line_seen_steps = 0
-            return
-        if any(self.hw.read_ir()):
+        """
+        LINE_LOST and the line is steadily back under the sensors (the robot was
+        put back on the track): with auto_resume_steps > 0 and the dashboard still
+        there, carry on; otherwise become IDLE - "ready, press START" - without moving.
+        """
+        if self.live_ir is not None and any(self.live_ir):
             self.line_seen_steps += 1
         else:
             self.line_seen_steps = 0
+        steps = self.config.auto_resume_steps
+        last = self.activity.get(self.controller) if self.controller is not None else None
+        may_drive = steps > 0 and last is not None and now - last <= self.config.client_timeout_s
+        if not may_drive:
+            if self.line_seen_steps >= READY_STEPS:
+                self.line_seen_steps = 0
+                self._halt("IDLE", "on the line again - ready, press START")
+            return
         if self.line_seen_steps >= steps:
             self.line_seen_steps = 0
             self.lost_since = None
@@ -383,13 +403,31 @@ class Robot:
         self.hw.stop_now()
         angle = {"left": self.config.servo_left_deg, "right": self.config.servo_right_deg,
                  "centre": self.config.servo_centre_deg}[side]
-        self.hw.set_servo(angle)
-        self.scan = {"side": side, "phase": "turning", "until": now + self.config.servo_settle_s, "attempt": 0,
+        self.scan = {"side": side, "phase": "turning", "target": angle, "attempt": 0,
+                     "angle": self.config.servo_centre_deg, "swept_at": now, "sent": None,
                      "then": then, "manual": manual}
+        self._sweep(now)
         self.state = "SCANNING_PLANT"
         self.reason = (f"{'manual scan' if manual else 'plant'} on the {side}; "
                        f"camera turned to {angle:+.0f} deg")
         self._event("SCANNING_PLANT", self.reason)
+
+    def _sweep(self, now):
+        """Move the camera toward scan["target"] at servo_speed_deg_s. True once it is there."""
+        scan = self.scan
+        target, angle = scan["target"], scan["angle"]
+        speed = self.config.servo_speed_deg_s
+        if speed <= 0:
+            angle = target
+        else:
+            step = speed * max(0.0, now - scan["swept_at"])
+            angle = target if abs(target - angle) <= step else angle + math.copysign(step, target - angle)
+        scan["angle"], scan["swept_at"] = angle, now
+        # Send at most every ~2 degrees (and always the final angle): fewer, cleaner servo updates.
+        if scan["sent"] != angle and (scan["sent"] is None or angle == target or abs(angle - scan["sent"]) >= 2.0):
+            self.hw.set_servo(angle)
+            scan["sent"] = angle
+        return angle == target
 
     def _start_job(self):
         self.scan["attempt"] += 1
@@ -414,7 +452,11 @@ class Robot:
     def _advance_scan(self, now):
         scan = self.scan
         if scan["phase"] == "turning":
-            # Wait for the servo to settle, and for any older job to finish
+            if self._sweep(now):
+                scan["phase"] = "holding"
+                scan["until"] = now + self.config.servo_settle_s + self.config.pause_before_photo_s
+        elif scan["phase"] == "holding":
+            # Camera steady, then the photo - once any older job has finished
             # (the camera and the model are never used twice at once).
             if now >= scan["until"] and (self.job is None or self.job.done):
                 self.hw.set_servo(None)          # signal off: no jitter during the photo
@@ -430,12 +472,14 @@ class Robot:
                                           rejected_reason=f"{CAMERA_PROBLEM}: {job.error}")
             else:
                 result = job.result
-            self.last_result = {"side": scan["side"], "manual": scan["manual"], "at": time.time(),
-                                "attempt": scan["attempt"],
-                                "accepted": result.accepted, "disease": result.disease_name,
-                                "label": result.label, "confidence": result.confidence,
-                                "plant_number": result.plant_number, "rejected_reason": result.rejected_reason,
-                                "repeat_of": result.repeat_of}
+            camera_problem = (result.rejected_reason or "").startswith(CAMERA_PROBLEM)
+            if not camera_problem:   # a camera problem is only logged: the dashboard keeps the last plant
+                self.last_result = {"side": scan["side"], "manual": scan["manual"], "at": time.time(),
+                                    "attempt": scan["attempt"],
+                                    "accepted": result.accepted, "disease": result.disease_name,
+                                    "label": result.label, "confidence": result.confidence,
+                                    "plant_number": result.plant_number,
+                                    "rejected_reason": result.rejected_reason, "repeat_of": result.repeat_of}
             if result.accepted:
                 self.scans_done += 1
                 again = " (same photo as before: past result)" if result.repeat_of else ""
@@ -453,9 +497,16 @@ class Robot:
             else:
                 self._event("PLANT_NOT_INSPECTED", f"{scan['side']} side: no usable result after "
                                                    f"{scan['attempt']} photos; moving on")
-            self.hw.set_servo(0.0)
-            scan["phase"] = "centering"
-            scan["until"] = now + self.config.servo_settle_s
+            scan["phase"] = "showing"               # leave the result on screen for a moment
+            scan["until"] = now + self.config.show_result_s
+        elif scan["phase"] == "showing":
+            if now >= scan["until"]:
+                scan.update(phase="returning", target=self.config.servo_centre_deg, swept_at=now, sent=None)
+                self._sweep(now)
+        elif scan["phase"] == "returning":
+            if self._sweep(now):
+                scan["phase"] = "centering"
+                scan["until"] = now + self.config.servo_settle_s
         elif scan["phase"] == "centering":
             if now < scan["until"]:
                 return
@@ -485,6 +536,14 @@ class Robot:
             self._log(f"[WATCHDOG] control loop silent for {now - last:.2f} s; motors stopped")
 
     # ── status ──────────────────────────────────────────────────────────
+    def _line_status(self, line):
+        """The line follower's last command while driving; the live IR while stopped."""
+        if self.state in ("LINE_FOLLOWING", "SCANNING_PLANT") or self.live_ir is None:
+            return None if line is None else {"mode": line.mode, "position": line.position,
+                                              "sensors": list(line.sensors)}
+        return {"mode": "on the line" if any(self.live_ir) else "no line", "position": None,
+                "sensors": list(self.live_ir)}
+
     def status(self, now=None):
         with self._lock:
             now = self._now(now)
@@ -504,8 +563,7 @@ class Robot:
                     "standby": bool(getattr(hw, "standby_enabled", False)),
                     "powerLocked": not getattr(hw, "standby_enabled", False),
                 },
-                "line": None if line is None else {"mode": line.mode, "position": line.position,
-                                                   "sensors": list(line.sensors)},
+                "line": self._line_status(line),
                 "plant": {
                     "triggerCm": self.config.plant.trigger_cm,
                     "leftCm": self.last_distances["left"],
@@ -798,6 +856,8 @@ def main(argv=None):
     parser.add_argument("--hardware", choices=("mock", "gpio"), default="mock",
                         help="mock: fake pins, nothing moves (default). gpio: the real robot (lgpio).")
     parser.add_argument("--gpiochip", type=int, default=0, help="gpio only: GPIO chip number (Pi 4: 0)")
+    parser.add_argument("--camera", type=int, default=None,
+                        help="gpio only: webcam number N of /dev/videoN (default: find it)")
     parser.add_argument("--simulate", action="store_true", help="mock only: a simulated track with plants")
     parser.add_argument("--socket", default=config.CONTROLLER_SOCKET_PATH, help="Unix socket for the dashboard")
     parser.add_argument("--inspect", choices=("model", "fake"), default="model",
@@ -820,13 +880,19 @@ def main(argv=None):
     inspect = make_inspector(args.inspect, data_dir)      # load the model before claiming GPIO
     if args.hardware == "gpio":
         try:
-            hw = LgpioHardware(LgpioConfig(gpiochip=args.gpiochip, camera_index=config.CAMERA_INDEX,
+            hw = LgpioHardware(LgpioConfig(gpiochip=args.gpiochip, camera_index=args.camera,
                                            camera_warmup_frames=config.CAMERA_WARMUP_FRAMES))
         except RuntimeError as error:
             print(f"Cannot start the real robot: {error}", file=sys.stderr)
             return 2
     else:
         hw = MockHardware(simulator=TrackSimulator() if args.simulate else None)
+    if args.hardware == "gpio":
+        if hw.camera_index is not None:
+            print(f"camera: webcam /dev/video{hw.camera_index}")
+        else:
+            print("camera: NO WEBCAM FOUND - plants will be reported as camera problems. "
+                  "Check it is plugged in (ls /dev/video*), or pass --camera N.")
     robot = Robot(hw, inspect, log=print, photo_path=os.path.join(data_dir, "latest_photo.jpg"))
     try:
         server = RobotServer(robot, args.socket).start()

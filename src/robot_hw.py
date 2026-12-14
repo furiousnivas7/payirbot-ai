@@ -27,6 +27,7 @@ import random
 import threading
 import time
 from dataclasses import dataclass
+from typing import Optional
 
 from PIL import Image
 
@@ -60,7 +61,7 @@ class LgpioConfig:
     servo_right_us: int = 600            # full right (0 deg)
     echo_start_timeout_s: float = 0.010
     echo_max_s: float = 0.0035           # ~60 cm; a longer echo = nothing in range
-    camera_index: int = 0
+    camera_index: Optional[int] = None    # None = find the webcam (first /dev/videoN, N < 10, that gives a frame)
     camera_warmup_frames: int = 5        # always read at least this many (flushes stale buffered frames)
     camera_min_brightness: float = 40.0  # keep reading until a frame is this bright (0-255) ...
     camera_settle_s: float = 2.0         # ... or this long has passed (auto-exposure settling)
@@ -84,6 +85,7 @@ class LgpioHardware:
         self.servo_angle = None
         self._servo_on = False             # lgpio refuses "servo off" when no servo signal is running
         self._camera = None                # kept open, so auto-exposure stays settled between photos
+        self.camera_index = None           # the /dev/videoN in use, once found
         self._camera_lock = threading.Lock()
         self._last = {}                    # pwm pin -> (in1, in2, duty): skip redundant writes
         self._claimed = []
@@ -239,12 +241,35 @@ class LgpioHardware:
     # ── camera ──
     def _open_camera(self):
         import cv2
-        camera = cv2.VideoCapture(self.config.camera_index)
-        if not camera.isOpened():
+        try:   # OpenCV prints a warning for every device it cannot open: keep the log readable
+            cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_SILENT)
+        except AttributeError:
+            pass
+        for index in self._camera_candidates():
+            camera = cv2.VideoCapture(index)
+            if camera.isOpened():
+                ok, _frame = camera.read()
+                if ok:
+                    self._camera = camera
+                    self.camera_index = index
+                    self._read_settled()
+                    return
             camera.release()
-            raise RuntimeError(f"could not open camera {self.config.camera_index}")
-        self._camera = camera
-        self._read_settled()
+        if self.config.camera_index is not None:
+            raise RuntimeError(f"could not open camera {self.config.camera_index} (/dev/video{self.config.camera_index})")
+        raise RuntimeError("no webcam found (no /dev/videoN below 10 gives a picture) - is it plugged in?")
+
+    def _camera_candidates(self):
+        """The configured camera, or every /dev/videoN with N < 10 (10+ are the Pi's own codec/ISP devices)."""
+        if self.config.camera_index is not None:
+            return [self.config.camera_index]
+        found = sorted(int(name[len("/dev/video"):]) for name in glob.glob("/dev/video*")
+                       if name[len("/dev/video"):].isdigit())
+        found = [n for n in found if n < 10]
+        if self.camera_index is not None and self.camera_index in found:   # the one that worked before first
+            found.remove(self.camera_index)
+            found.insert(0, self.camera_index)
+        return found or [0]
 
     def _read_settled(self):
         """
