@@ -90,10 +90,10 @@ class RobotConfig:
     # old test script), to see what the line follower does. 0 = off.
     line_log_s: float = 0.0
     # LINE_LOST: carry on by itself once the line is seen again under the sensors
-    # for this many control steps in a row. 0 (default) = the end of the line is
-    # the end: stay stopped until START. Only ever while the dashboard that
-    # started the robot is still connected.
-    auto_resume_steps: int = 0
+    # for this many control steps in a row (like the old test script: "line
+    # detected -> moving"). 0 = stay stopped until START. Only ever while the
+    # dashboard that started the robot is still connected.
+    auto_resume_steps: int = 3
     servo_left_deg: float = -90.0
     servo_right_deg: float = 90.0
     servo_centre_deg: float = 0.0
@@ -367,8 +367,8 @@ class Robot:
                     if self.lost_since is None:
                         self.lost_since = now
                     elif now - self.lost_since > self.config.lost_grace_s:
-                        self._halt("LINE_LOST", "end of the line (no black line under the sensors); "
-                                                "stopped - press START to go again")
+                        self._halt("LINE_LOST", "no black line under the sensors; stopped - "
+                                                "moves on by itself when it sees the line again")
                     return
                 self.lost_since = None
                 self._drive(command.left, command.right)

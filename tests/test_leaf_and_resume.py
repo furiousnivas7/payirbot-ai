@@ -208,9 +208,20 @@ class AutoContinueTest(unittest.TestCase):
         self.assertIn(self.r.state, ("LINE_LOST", "IDLE"))
         self.assertFalse(self.hw.moving)
 
-    def test_default_end_of_line_stays_stopped(self):
+    def test_default_waits_then_drives_on_like_the_script(self):
         self.make(auto_resume_steps=robot.RobotConfig().auto_resume_steps)
-        self.assertEqual(self.r.config.auto_resume_steps, 0)
+        self.assertGreater(self.r.config.auto_resume_steps, 0)
+        self.lose_line()
+        self.run_for(0.5)
+        self.assertEqual(self.r.state, "LINE_LOST")          # stopped, waiting for the line
+        self.assertFalse(self.hw.moving)
+        self.hw.ir = CENTRE                                  # line under the sensors again
+        self.run_for(0.1)
+        self.assertEqual(self.r.state, "LINE_FOLLOWING")
+        self.assertTrue(self.hw.moving)
+
+    def test_zero_end_of_line_stays_stopped(self):
+        self.make(auto_resume_steps=0)
         self.lose_line()
         self.hw.ir = (False,) * 5
         self.run_for(0.5)
