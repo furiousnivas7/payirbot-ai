@@ -488,3 +488,42 @@ class TrackSimulator:
             "left": (6.0 + noise) if side == "left" else FAR_CM,
             "right": (6.0 + noise) if side == "right" else FAR_CM,
         }
+
+
+def ir_sensor_test(gpiochip=0, lgpio_module=None, reads=None, interval_s=0.2, out=print):
+    """
+    Show the raw IR pin values live (python src/robot.py --ir-test). Nothing moves:
+    only STBY (held LOW) and the five IR inputs are claimed. Put each sensor over the
+    black line and over the floor, and note which value (0 or 1) means black.
+    reads=None runs until Ctrl+C.
+    """
+    if lgpio_module is None:
+        import lgpio as lgpio_module
+    lg = lgpio_module
+    ir_pins = [PINS[f"IR_S{i}"] for i in range(1, 6)]
+    chip = lg.gpiochip_open(gpiochip)
+    claimed = []
+    try:
+        lg.gpio_claim_output(chip, PINS["STBY"], 0)          # motor driver off
+        claimed.append(PINS["STBY"])
+        for pin in ir_pins:
+            lg.gpio_claim_input(chip, pin)
+            claimed.append(pin)
+        out("Raw IR pins S1..S5 (Ctrl+C to stop). Move each sensor over the black line and over the floor.")
+        count = 0
+        while reads is None or count < reads:
+            raw = [lg.gpio_read(chip, pin) for pin in ir_pins]
+            out("S1..S5 raw: " + " ".join(str(v) for v in raw)
+                + f"   (the code reads 0 = black now: {' '.join('●' if v == 0 else '○' for v in raw)})")
+            count += 1
+            if reads is None or count < reads:
+                time.sleep(interval_s)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for pin in claimed:
+            try:
+                lg.gpio_free(chip, pin)
+            except Exception:
+                pass
+        lg.gpiochip_close(chip)

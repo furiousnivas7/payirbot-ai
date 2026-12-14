@@ -776,6 +776,32 @@ class FakeLgpio:
         self.servo.append(pulse)
 
 
+class IrSensorTestModeTest(unittest.TestCase):
+    def test_shows_raw_values_and_never_enables_the_motors(self):
+        from robot_hw import ir_sensor_test
+        fake = FakeLgpio()
+        fake.reads = {PINS["IR_S1"]: 0, PINS["IR_S3"]: 0}
+        lines = []
+        ir_sensor_test(lgpio_module=fake, reads=2, interval_s=0, out=lines.append)
+        self.assertEqual(fake.claimed_out, {PINS["STBY"]: 0})          # only STBY, held LOW
+        self.assertEqual(fake.levels[PINS["STBY"]], 0)
+        self.assertEqual(sorted(fake.claimed_in), sorted(PINS[f"IR_S{i}"] for i in range(1, 6)))
+        self.assertIn("S1..S5 raw: 0 1 0 1 1", lines[1])
+        self.assertTrue(fake.closed)
+        self.assertEqual(sorted(fake.freed), sorted([PINS["STBY"]] + [PINS[f"IR_S{i}"] for i in range(1, 6)]))
+
+    def test_ir_black_high_flips_the_reading(self):
+        fake = FakeLgpio()
+        fake.reads = {PINS["IR_S3"]: 1}
+        for pin in (PINS["IR_S1"], PINS["IR_S2"], PINS["IR_S4"], PINS["IR_S5"]):
+            fake.reads[pin] = 0
+        hw = LgpioHardware(LgpioConfig(line_active_low=False), lgpio_module=fake)
+        try:
+            self.assertEqual(hw.read_ir(), (False, False, True, False, False))
+        finally:
+            hw.close()
+
+
 class FakeCamera:
     """cv2.VideoCapture stand-in: a list of frame brightness values (None = read fails)."""
 
