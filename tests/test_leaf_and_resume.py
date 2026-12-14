@@ -335,7 +335,9 @@ class LiftedRobotTest(unittest.TestCase):
         self.run_for(0.2)
         self.assertTrue(self.hw.moving)
         self.hw.ir = self.ALL_BLACK
-        self.run_for(0.5)
+        self.run_for(0.5)                         # a black start box: still driving
+        self.assertEqual(self.r.state, "LINE_FOLLOWING")
+        self.run_for(1.0)
         self.assertEqual(self.r.state, "IDLE")
         self.assertFalse(self.hw.moving)
         self.assertIn("lifted", self.r.reason)
@@ -385,3 +387,37 @@ class LineLogTest(unittest.TestCase):
         self.r.start("c", now=0.0)
         self.run_for(0.5)
         self.assertFalse([line for line in lines if line.startswith("IR=")])
+
+
+class GapTest(unittest.TestCase):
+    """A thin line can sit between two sensors: all five read white for a moment."""
+
+    def test_centred_line_vanishing_keeps_driving_straight(self):
+        f = LineFollower()
+        f.update(CENTRE, 0.0)
+        f.update(CENTRE, 1.0)                     # centred for a while (no side memory)
+        command = f.update(NONE, 1.05)
+        self.assertEqual(command.mode, "gap")
+        self.assertEqual((command.left, command.right), (0.6, 0.6))
+        self.assertEqual(f.update((False, False, False, True, False), 1.1).mode, "turn")
+
+    def test_gives_up_after_gap_forward_s(self):
+        f = LineFollower()
+        f.update(CENTRE, 1.0)
+        self.assertEqual(f.update(NONE, 1.2).mode, "gap")
+        self.assertEqual(f.update(NONE, 1.35).mode, "lost")
+
+    def test_never_seen_is_lost(self):
+        self.assertEqual(LineFollower().update(NONE, 0.0).mode, "lost")
+
+    def test_robot_drives_through_a_short_gap(self):
+        t = AutoContinueTest()
+        AutoContinueTest.make(t, auto_resume_steps=0)
+        t.r.start("c", now=0.0)
+        AutoContinueTest.run_for(t, 1.0)
+        t.hw.ir = NONE
+        AutoContinueTest.run_for(t, 0.15)
+        self.assertTrue(t.hw.moving)
+        t.hw.ir = CENTRE
+        AutoContinueTest.run_for(t, 0.5)
+        self.assertEqual(t.r.state, "LINE_FOLLOWING")

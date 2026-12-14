@@ -411,8 +411,8 @@ class RobotTest(unittest.TestCase):
         self.r.start("c", now=0.0)
         self.run_for(0.5)                                      # centred for a while
         self.hw.ir = (False,) * 5
-        self.run_for(0.2)                                      # gone 0.2 s < 0.3 s grace
-        self.assertFalse(self.hw.moving)
+        self.run_for(0.2)                                      # gone 0.2 s: drives straight through the gap
+        self.assertTrue(self.hw.moving)
         self.hw.ir = CENTRE
         self.run_for(0.1)
         self.assertEqual(self.r.state, "LINE_FOLLOWING")
