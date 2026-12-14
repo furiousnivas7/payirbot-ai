@@ -319,3 +319,69 @@ class CameraSearchTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiftedRobotTest(unittest.TestCase):
+    """All five sensors on black (robot picked up: nothing reflects) -> stop."""
+
+    make = AutoContinueTest.make
+    run_for = AutoContinueTest.run_for
+
+    ALL_BLACK = (True,) * 5
+
+    def test_lifted_robot_stops_and_waits_for_start(self):
+        self.make(auto_resume_steps=0)
+        self.r.start("c", now=0.0)
+        self.run_for(0.2)
+        self.assertTrue(self.hw.moving)
+        self.hw.ir = self.ALL_BLACK
+        self.run_for(0.5)
+        self.assertEqual(self.r.state, "IDLE")
+        self.assertFalse(self.hw.moving)
+        self.assertIn("lifted", self.r.reason)
+        self.hw.ir = CENTRE                       # put back down: does not drive by itself
+        self.run_for(1.0)
+        self.assertEqual(self.r.state, "IDLE")
+        self.assertFalse(self.hw.moving)
+
+    def test_short_cross_line_is_driven_over(self):
+        self.make(auto_resume_steps=0)
+        self.r.start("c", now=0.0)
+        self.run_for(0.2)
+        self.hw.ir = self.ALL_BLACK
+        self.run_for(0.1)                         # a cross line passes quickly
+        self.hw.ir = CENTRE
+        self.run_for(0.5)
+        self.assertEqual(self.r.state, "LINE_FOLLOWING")
+        self.assertTrue(self.hw.moving)
+
+    def test_can_be_switched_off(self):
+        self.make(auto_resume_steps=0, all_black_stop_s=0)
+        self.r.start("c", now=0.0)
+        self.hw.ir = self.ALL_BLACK
+        self.run_for(1.0)
+        self.assertEqual(self.r.state, "LINE_FOLLOWING")
+
+
+class LineLogTest(unittest.TestCase):
+    make = AutoContinueTest.make
+    run_for = AutoContinueTest.run_for
+
+    def test_prints_ir_error_and_wheels_while_following(self):
+        self.make(auto_resume_steps=0, line_log_s=0.3)
+        lines = []
+        self.r._log = lines.append
+        self.r.start("c", now=0.0)
+        self.hw.ir = (False, False, False, True, False)        # line slightly right
+        self.run_for(1.0)
+        logged = [line for line in lines if line.startswith("IR=")]
+        self.assertTrue(3 <= len(logged) <= 4, logged)
+        self.assertIn("IR=[0, 0, 0, 1, 0] | Err=+1.00 | L=100 R=BRK | turn", logged[0])
+
+    def test_off_by_default(self):
+        self.make(auto_resume_steps=0)
+        lines = []
+        self.r._log = lines.append
+        self.r.start("c", now=0.0)
+        self.run_for(0.5)
+        self.assertFalse([line for line in lines if line.startswith("IR=")])
