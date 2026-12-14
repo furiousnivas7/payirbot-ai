@@ -70,6 +70,15 @@ def scan_text(scanning):
     return f"{what} on the {scanning.get('side', '?')} side: {phase}{extra}"
 
 
+# Robot events that pop up on the dashboard: type -> (icon, title)
+POP_UP_EVENTS = {
+    "PLANT_INSPECTED": ("🌱", "Plant inspected"),
+    "NOT_A_PLANT": ("🚫", "Not a plant"),
+    "CAMERA_PROBLEM": ("📷", "Camera problem"),
+    "PLANT_NOT_INSPECTED": ("⚠️", "Plant not inspected"),
+}
+
+
 def result_summary(result):
     """(level, text) for the latest plant result; level is success | warning | error | None."""
     if not result:
@@ -83,6 +92,8 @@ def result_summary(result):
         return level, (f"Plant {result.get('plant_number')} ({where}): {disease}, "
                        f"{confidence:.0f}% confidence{again}")
     reason = result.get("rejected_reason") or f"uncertain ({(result.get('confidence') or 0) * 100:.0f}%)"
+    if reason.startswith("Camera problem"):
+        return "warning", f"📷 Camera problem ({where}): {reason[len('Camera problem: '):]} - check the webcam"
     if reason.startswith("Not a plant"):
         return "warning", f"🚫 Not a plant ({where}): {reason[len('Not a plant: '):]}"
     return "warning", f"Plant ({where}) not inspected after {result.get('attempt')} photo(s): {reason}"

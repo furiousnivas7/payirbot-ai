@@ -12,7 +12,7 @@ Shown, top to bottom:
   connection - controls (START / STOP; RESET only after a fault)
   live status (state, line, IR sensors, both ultrasonic distances)
   the plant being scanned now, and the latest scan with its photo
-  totals and the diseased-plant history, the robot's event log
+  totals, the robot's event log
 """
 
 import os
@@ -54,6 +54,21 @@ def show_image(column, path, caption=None):
         column.image(path, caption=caption, use_column_width=True)  # older Streamlit (e.g. 1.24)
 
 
+def pop_up_new_results(events):
+    """A short pop-up for each new plant result (not for history already shown)."""
+    if not events or not hasattr(st, "toast"):
+        return
+    newest = max(event["at"] for event in events)
+    seen = st.session_state.get("toasted_until")
+    st.session_state["toasted_until"] = newest
+    if seen is None:                       # first look at this robot: no pop-ups for old events
+        return
+    for event in events:
+        if event["at"] > seen and event["type"] in view.POP_UP_EVENTS:
+            icon, title = view.POP_UP_EVENTS[event["type"]]
+            st.toast(f"**{title}** - {event['detail']}", icon=icon)
+
+
 def remember(outcome, success_text):
     """Show a command's result on the next run (buttons rerun the page)."""
     if outcome.ok:
@@ -68,6 +83,7 @@ def draw_page():
     snap = LINK.snapshot()
     connected = snap.connection == "connected"
     status = (snap.status or {}) if connected else {}
+    pop_up_new_results(status.get("events") or [])
     state = status.get("state")
     # The robot's results folder as it last reported it, kept on the shared link so the
     # history stays the same while robot.py is down.
@@ -142,10 +158,9 @@ def draw_page():
         {"success": st.success, "error": st.error}[notice[0]](notice[1])
 
     if latched:
-        st.error(f"{view.state_label(state)}: {status.get('stateReason', '')}")
-        confirm_col, reset_col = st.columns([3, 1])
-        confirm = confirm_col.checkbox("I checked the robot and its surroundings - it is safe", key="reset_ok")
-        if reset_col.button("RESET", disabled=not confirm, use_container_width=True):
+        message_col, reset_col = st.columns([3, 1])
+        message_col.error(f"{view.state_label(state)}: {status.get('stateReason', '')}")
+        if reset_col.button("RESET", use_container_width=True, help="Clears the fault. The robot stays stopped."):
             remember(LINK.command("RESET"), "Reset. The robot stays stopped until START.")
             rerun()
 
@@ -211,30 +226,16 @@ def draw_page():
             st.divider()
 
 
-    # ── totals + history ──────────────────────────────────────────────────────
+    # ── totals ────────────────────────────────────────────────────────────────
     if os.path.exists(db_path):
         total, healthy, diseased = db.get_summary_stats(db_path)
-        records = db.get_disease_inspections(db_path)
     else:
         total = healthy = diseased = 0
-        records = []
 
     c1, c2, c3 = st.columns(3)
     c1.metric("Plants inspected", total)
     c2.metric("Healthy", healthy)
     c3.metric("Diseased", diseased)
-
-    st.subheader(f"Diseased plants ({len(records)})")
-    if not records:
-        st.caption("None found yet.")
-    for plant_number, disease, confidence, image_path, timestamp in records[:20]:
-        img_col, text_col = st.columns([1, 5])
-        if os.path.exists(image_path):
-            show_image(img_col, image_path)
-        text_col.markdown(f"**Plant {plant_number}** · ⚠️ {disease}")
-        text_col.caption(f"{confidence * 100:.0f}% confidence · {timestamp}")
-    if len(records) > 20:
-        st.caption(f"... and {len(records) - 20} older.")
 
     if connected and status.get("events"):
         with st.expander("Robot log"):

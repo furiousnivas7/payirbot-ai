@@ -113,6 +113,14 @@ class InspectorTest(unittest.TestCase):
 
 
 class NotAPlantWordingTest(unittest.TestCase):
+    def test_dashboard_says_camera_problem(self):
+        import robot_status_view as view
+        level, text = view.result_summary({"side": "left", "accepted": False, "attempt": 3,
+                                           "rejected_reason": "Camera problem: could not open camera 0"})
+        self.assertEqual(level, "warning")
+        self.assertIn("could not open camera 0", text)
+        self.assertIn("CAMERA_PROBLEM", view.POP_UP_EVENTS)
+
     def test_dashboard_says_not_a_plant(self):
         import robot_status_view as view
         level, text = view.result_summary({"side": "right", "accepted": False, "attempt": 3,

@@ -59,10 +59,12 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import leaf_check
+from inspection import InspectionResult
 from line_follower import BRAKE, LineFollower, LineFollowerConfig
 from plant_trigger import PlantTriggerConfig, SideTrigger
 
 PROTOCOL_VERSION = 1
+CAMERA_PROBLEM = "Camera problem"
 MOVING_STATES = ("LINE_FOLLOWING", "SCANNING_PLANT")
 LATCHED_STATES = ("EMERGENCY_STOP", "ERROR")
 COMMANDS = ("STATUS", "DIAGNOSTICS", "START", "STOP", "RESUME", "EMERGENCY_STOP", "RESET", "SCAN_PLANT")
@@ -172,6 +174,7 @@ class Robot:
         self.next_us_side = 0                   # left and right sensors take turns (no crosstalk)
         self.lost_since = None
         self.line_seen_steps = 0
+        self.servo_off_at = None                # camera centred after a cut-short scan: signal off then
         self.last_result = None
         self.scans_done = 0
         self.events = collections.deque(maxlen=30)
@@ -200,10 +203,16 @@ class Robot:
             self.hw.stop_now()
         finally:
             if self.scan is not None:
+                # Scan cut short: turn the camera back to the centre (its signal
+                # is switched off once it has had time to get there, in step()).
                 try:
-                    self.hw.set_servo(None)
+                    self.hw.set_servo(self.config.servo_centre_deg)
+                    self.servo_off_at = self._now(None) + self.config.servo_settle_s
                 except Exception:
-                    pass
+                    try:
+                        self.hw.set_servo(None)
+                    except Exception:
+                        pass
             self.scan = None
             self.pending.clear()
             if state not in MOVING_STATES and state != "LINE_LOST":
@@ -300,6 +309,9 @@ class Robot:
             if self.stalled and self.state not in LATCHED_STATES:
                 self._halt("ERROR", "the control loop stalled; the watchdog stopped the motors")
             self.hw.poll(now)
+            if self.servo_off_at is not None and now >= self.servo_off_at and self.scan is None:
+                self.servo_off_at = None
+                self.hw.set_servo(None)
 
             if self.state in MOVING_STATES and self.controller is not None:
                 last = self.activity.get(self.controller)
@@ -412,9 +424,12 @@ class Robot:
             if not job.done:
                 return
             if job.error is not None:
-                self._halt("ERROR", f"plant scan failed on the {scan['side']} side: {job.error}")
-                return
-            result = job.result
+                # A camera (or model) failure is not a robot fault: retake, and if it
+                # keeps failing, report it and carry on - no RESET needed.
+                result = InspectionResult("", 0.0, accepted=False,
+                                          rejected_reason=f"{CAMERA_PROBLEM}: {job.error}")
+            else:
+                result = job.result
             self.last_result = {"side": scan["side"], "manual": scan["manual"], "at": time.time(),
                                 "attempt": scan["attempt"],
                                 "accepted": result.accepted, "disease": result.disease_name,
@@ -431,6 +446,8 @@ class Robot:
                 self._event("RETAKE", f"{scan['side']} photo {scan['attempt']}: {why}")
                 self._start_job()
                 return
+            elif (result.rejected_reason or "").startswith(CAMERA_PROBLEM):
+                self._event("CAMERA_PROBLEM", f"{scan['side']} side: {result.rejected_reason}; moving on")
             elif leaf_check.is_not_plant(result.rejected_reason):
                 self._event("NOT_A_PLANT", f"{scan['side']} side: {result.rejected_reason}; moving on")
             else:
@@ -730,7 +747,7 @@ def make_inspector(mode, data_dir, log=print):
     """inspect(image) -> InspectionResult; saves accepted results to data_dir."""
     import db
     from config import MIN_CONFIDENCE, TFLITE_MODEL_PATH
-    from inspection import InspectionResult, check_image_quality, record_inspection
+    from inspection import check_image_quality, record_inspection
 
     db_path = os.path.join(data_dir, "payirbot.db")
     images_dir = os.path.join(data_dir, "captured_images")
