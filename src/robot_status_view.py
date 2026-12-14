@@ -8,7 +8,7 @@ STATE_LABELS = {
     "IDLE": "⏸️ Idle - press START",
     "LINE_FOLLOWING": "🟢 Following the line",
     "SCANNING_PLANT": "📷 Scanning a plant",
-    "LINE_LOST": "🏁 End of the line - stopped",
+    "LINE_LOST": "⏸ No line - stopped, waiting for the line",
     "EMERGENCY_STOP": "🛑 Emergency stop",
     "ERROR": "❌ Error - check and RESET",
 }
