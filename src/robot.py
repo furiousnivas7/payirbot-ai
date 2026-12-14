@@ -58,6 +58,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+import leaf_check
 from line_follower import BRAKE, LineFollower, LineFollowerConfig
 from plant_trigger import PlantTriggerConfig, SideTrigger
 
@@ -76,9 +77,10 @@ class RobotConfig:
     ultrasonic_interval_s: float = 0.02    # one reading this often, left and right in turn
     lost_grace_s: float = 0.3              # line gone this long (after the search) -> LINE_LOST
     # LINE_LOST: carry on by itself once the line is seen again under the sensors
-    # for this many control steps in a row (0 = wait for RESUME/START). Only
-    # while the dashboard that started the robot is still connected.
-    auto_resume_steps: int = 5
+    # for this many control steps in a row. 0 (default) = the end of the line is
+    # the end: stay stopped until START. Only ever while the dashboard that
+    # started the robot is still connected.
+    auto_resume_steps: int = 0
     servo_left_deg: float = -90.0
     servo_right_deg: float = 90.0
     servo_centre_deg: float = 0.0
@@ -321,8 +323,8 @@ class Robot:
                     if self.lost_since is None:
                         self.lost_since = now
                     elif now - self.lost_since > self.config.lost_grace_s:
-                        self._halt("LINE_LOST", "no black line under the sensors; "
-                                                "carries on when the line is back under it")
+                        self._halt("LINE_LOST", "end of the line (no black line under the sensors); "
+                                                "stopped - press START to go again")
                     return
                 self.lost_since = None
                 self._drive(command.left, command.right)
@@ -429,6 +431,8 @@ class Robot:
                 self._event("RETAKE", f"{scan['side']} photo {scan['attempt']}: {why}")
                 self._start_job()
                 return
+            elif leaf_check.is_not_plant(result.rejected_reason):
+                self._event("NOT_A_PLANT", f"{scan['side']} side: {result.rejected_reason}; moving on")
             else:
                 self._event("PLANT_NOT_INSPECTED", f"{scan['side']} side: no usable result after "
                                                    f"{scan['attempt']} photos; moving on")
@@ -726,7 +730,6 @@ def make_inspector(mode, data_dir, log=print):
     """inspect(image) -> InspectionResult; saves accepted results to data_dir."""
     import db
     from config import MIN_CONFIDENCE, TFLITE_MODEL_PATH
-    import leaf_check
     from inspection import InspectionResult, check_image_quality, record_inspection
 
     db_path = os.path.join(data_dir, "payirbot.db")
@@ -744,9 +747,15 @@ def make_inspector(mode, data_dir, log=print):
     def inspect(image):
         # 1. a usable photo (not dark / blank), 2. a plant leaf in it,
         # 3. not a photo we already have, 4. the model.
-        problem = check_image_quality(image) or leaf_check.leaf_problem(image)
-        if problem:
-            return InspectionResult("", 0.0, accepted=False, rejected_reason=problem)
+        # The leaf check goes first: a dark wooden post is "not a plant", not "too dark".
+        quality = check_image_quality(image)
+        not_plant = leaf_check.leaf_problem(image)
+        if not_plant:
+            if quality:
+                not_plant += f" (also: {quality})"
+            return InspectionResult("", 0.0, accepted=False, rejected_reason=not_plant)
+        if quality:
+            return InspectionResult("", 0.0, accepted=False, rejected_reason=quality)
         fingerprint = leaf_check.image_hash(image)
         past = db.find_same_photo(fingerprint, leaf_check.SAME_PHOTO_MAX_BITS, db_path)
         if past:

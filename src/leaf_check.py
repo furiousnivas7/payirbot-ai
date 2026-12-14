@@ -25,6 +25,8 @@ PLANT_MIN_SATURATION = 50   # greys (walls, concrete) are not plant colour
 PLANT_MIN_VALUE = 40        # nor are near-black pixels
 MIN_PLANT_FRACTION = 0.12   # less than 12% plant colour -> "no plant leaf"
 
+NOT_A_PLANT = "Not a plant"
+
 SAME_PHOTO_MAX_BITS = 5     # hashes this close (of 64 bits) = the same photo
 
 
@@ -43,9 +45,14 @@ def leaf_problem(image, min_fraction=MIN_PLANT_FRACTION):
     """Why `image` is not a plant leaf, or None if it looks like one."""
     fraction = plant_colour_fraction(image)
     if fraction < min_fraction:
-        return (f"No plant leaf in the photo (only {fraction * 100:.0f}% plant colour, "
-                f"need {min_fraction * 100:.0f}%) - the model was not run.")
+        return (f"{NOT_A_PLANT}: only {fraction * 100:.0f}% leaf colour in the photo "
+                f"(a plant needs {min_fraction * 100:.0f}%) - the model was not run")
     return None
+
+
+def is_not_plant(reason):
+    """True if a rejection reason came from leaf_problem()."""
+    return bool(reason) and reason.startswith(NOT_A_PLANT)
 
 
 def image_hash(image):

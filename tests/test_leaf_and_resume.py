@@ -48,7 +48,7 @@ class LeafCheckTest(unittest.TestCase):
         for colour in (WOOD, WALL, SKIN):
             problem = leaf_check.leaf_problem(textured(colour))
             self.assertIsNotNone(problem, colour)
-            self.assertIn("No plant leaf", problem)
+            self.assertIn("Not a plant", problem)
 
     def test_same_photo_has_close_hash_and_different_photo_far(self):
         photo = textured(LEAF, seed=1, size=(320, 240))
@@ -72,10 +72,17 @@ class InspectorTest(unittest.TestCase):
     def rows(self):
         return db.get_summary_stats(self.db_path)[0]
 
+    def test_dark_non_plant_is_reported_as_not_a_plant(self):
+        dark_post = textured((25, 18, 12))
+        result = self.inspect(dark_post)
+        self.assertFalse(result.accepted)
+        self.assertTrue(result.rejected_reason.startswith("Not a plant"))
+        self.assertIn("too dark", result.rejected_reason)
+
     def test_not_a_leaf_is_not_saved(self):
         result = self.inspect(textured(WOOD))
         self.assertFalse(result.accepted)
-        self.assertIn("No plant leaf", result.rejected_reason)
+        self.assertIn("Not a plant", result.rejected_reason)
         self.assertEqual(self.rows(), 0)
 
     def test_same_photo_gives_the_past_result_without_a_new_record(self):
@@ -105,6 +112,15 @@ class InspectorTest(unittest.TestCase):
         self.assertEqual(result.repeat_of, 7)
 
 
+class NotAPlantWordingTest(unittest.TestCase):
+    def test_dashboard_says_not_a_plant(self):
+        import robot_status_view as view
+        level, text = view.result_summary({"side": "right", "accepted": False, "attempt": 3,
+                                           "rejected_reason": "Not a plant: only 3% leaf colour in the photo"})
+        self.assertEqual(level, "warning")
+        self.assertTrue(text.startswith("🚫 Not a plant (right side)"))
+
+
 class FollowerResumeTest(unittest.TestCase):
     def test_resume_keeps_the_line_side_and_searches(self):
         f = LineFollower()
@@ -121,6 +137,7 @@ class FollowerResumeTest(unittest.TestCase):
 
 class AutoContinueTest(unittest.TestCase):
     def make(self, **config):
+        config.setdefault("auto_resume_steps", 5)     # the optional "carry on" mode
         self.hw = MockHardware(images=[])
         self.hw.ir = CENTRE
         self.hw.distances = {"left": 50.0, "right": 50.0}
@@ -182,6 +199,16 @@ class AutoContinueTest(unittest.TestCase):
         # heartbeat timeout stops it: it never keeps driving unwatched.
         self.assertIn(self.r.state, ("LINE_LOST", "IDLE"))
         self.assertFalse(self.hw.moving)
+
+    def test_default_end_of_line_stays_stopped(self):
+        self.make(auto_resume_steps=robot.RobotConfig().auto_resume_steps)
+        self.assertEqual(self.r.config.auto_resume_steps, 0)
+        self.lose_line()
+        self.hw.ir = CENTRE                    # sensors flicker at the end of the track
+        self.run_for(0.5)
+        self.assertEqual(self.r.state, "LINE_LOST")
+        self.assertFalse(self.hw.moving)
+        self.assertTrue(self.r.resume("c", now=self.t).ok)   # START (sent as RESUME) goes again
 
     def test_can_be_switched_off(self):
         self.make(auto_resume_steps=0)

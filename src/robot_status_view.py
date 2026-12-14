@@ -8,7 +8,7 @@ STATE_LABELS = {
     "IDLE": "⏸️ Idle - press START",
     "LINE_FOLLOWING": "🟢 Following the line",
     "SCANNING_PLANT": "📷 Scanning a plant",
-    "LINE_LOST": "⚠️ Line lost - waiting for the line",
+    "LINE_LOST": "🏁 End of the line - stopped",
     "EMERGENCY_STOP": "🛑 Emergency stop",
     "ERROR": "❌ Error - check and RESET",
 }
@@ -83,4 +83,6 @@ def result_summary(result):
         return level, (f"Plant {result.get('plant_number')} ({where}): {disease}, "
                        f"{confidence:.0f}% confidence{again}")
     reason = result.get("rejected_reason") or f"uncertain ({(result.get('confidence') or 0) * 100:.0f}%)"
+    if reason.startswith("Not a plant"):
+        return "warning", f"🚫 Not a plant ({where}): {reason[len('Not a plant: '):]}"
     return "warning", f"Plant ({where}) not inspected after {result.get('attempt')} photo(s): {reason}"
