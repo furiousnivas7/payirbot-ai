@@ -85,6 +85,9 @@ class RobotConfig:
     # otherwise look like "line in the centre, drive on". A cross line is
     # passed in well under this time. 0 = off.
     all_black_stop_s: float = 0.25
+    # Print "IR=[..] | Err=.. | L=.. R=.." this often while following (like the
+    # old test script), to see what the line follower does. 0 = off.
+    line_log_s: float = 0.0
     # LINE_LOST: carry on by itself once the line is seen again under the sensors
     # for this many control steps in a row. 0 (default) = the end of the line is
     # the end: stay stopped until START. Only ever while the dashboard that
@@ -190,6 +193,7 @@ class Robot:
         self.next_us_side = 0                   # left and right sensors take turns (no crosstalk)
         self.lost_since = None
         self.all_black_since = None
+        self.last_line_log = None
         self.line_seen_steps = 0
         self.servo_off_at = None                # camera centred after a cut-short scan: signal off then
         self.last_result = None
@@ -355,6 +359,7 @@ class Robot:
                     return
                 command = self.follower.update(ir, now)
                 self.last_line = command
+                self._line_log(command, now)
                 if command.mode == "lost":
                     # Stop at once; give up only if the line stays gone (a flicker is not the end).
                     self.hw.set_motors(0.0, 0.0)
@@ -368,6 +373,16 @@ class Robot:
                 self._drive(command.left, command.right)
             elif self.state == "SCANNING_PLANT":
                 self._advance_scan(now)
+
+    def _line_log(self, command, now):
+        every = self.config.line_log_s
+        if every <= 0 or (self.last_line_log is not None and now - self.last_line_log < every):
+            return
+        self.last_line_log = now
+        wheel = lambda w: "BRK" if w == BRAKE else f"{w * 100:.0f}"
+        error = "  -  " if command.position is None else f"{command.position:+.2f}"
+        self._log(f"IR={[int(s) for s in command.sensors]} | Err={error} | "
+                  f"L={wheel(command.left)} R={wheel(command.right)} | {command.mode}")
 
     def _all_black_too_long(self, ir, now):
         limit = self.config.all_black_stop_s
@@ -881,6 +896,8 @@ def main(argv=None):
     parser.add_argument("--ir-black", choices=("low", "high"), default="low",
                         help="gpio only: the IR pin value on the black line (low = 0, the default; "
                              "use high if the dashboard shows no line while the robot is on it)")
+    parser.add_argument("--line-log", action="store_true",
+                        help="print IR / error / wheel speeds every 0.3 s while following the line")
     parser.add_argument("--ir-test", action="store_true",
                         help="show the raw IR sensor values live and exit (nothing moves)")
     parser.add_argument("--camera", type=int, default=None,
@@ -933,7 +950,8 @@ def main(argv=None):
         else:
             print("camera: NO WEBCAM FOUND - plants will be reported as camera problems. "
                   "Check it is plugged in (ls /dev/video*), or pass --camera N.")
-    robot = Robot(hw, inspect, log=print, photo_path=os.path.join(data_dir, "latest_photo.jpg"))
+    config = RobotConfig(line_log_s=0.3 if args.line_log else 0.0)
+    robot = Robot(hw, inspect, config, log=print, photo_path=os.path.join(data_dir, "latest_photo.jpg"))
     try:
         server = RobotServer(robot, args.socket).start()
     except Exception:

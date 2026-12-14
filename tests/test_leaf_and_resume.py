@@ -361,3 +361,27 @@ class LiftedRobotTest(unittest.TestCase):
         self.hw.ir = self.ALL_BLACK
         self.run_for(1.0)
         self.assertEqual(self.r.state, "LINE_FOLLOWING")
+
+
+class LineLogTest(unittest.TestCase):
+    make = AutoContinueTest.make
+    run_for = AutoContinueTest.run_for
+
+    def test_prints_ir_error_and_wheels_while_following(self):
+        self.make(auto_resume_steps=0, line_log_s=0.3)
+        lines = []
+        self.r._log = lines.append
+        self.r.start("c", now=0.0)
+        self.hw.ir = (False, False, False, True, False)        # line slightly right
+        self.run_for(1.0)
+        logged = [line for line in lines if line.startswith("IR=")]
+        self.assertTrue(3 <= len(logged) <= 4, logged)
+        self.assertIn("IR=[0, 0, 0, 1, 0] | Err=+1.00 | L=100 R=BRK | turn", logged[0])
+
+    def test_off_by_default(self):
+        self.make(auto_resume_steps=0)
+        lines = []
+        self.r._log = lines.append
+        self.r.start("c", now=0.0)
+        self.run_for(0.5)
+        self.assertFalse([line for line in lines if line.startswith("IR=")])
