@@ -17,8 +17,11 @@ The steering is the logic from the hand-tested lgpio script, made testable:
        raw < min_run          -> that wheel stops (would stall anyway)
        else                   -> min(max_speed, raw)
   4. Line lost: if it was seen off-centre within last_side_memory_s, keep
-     turning that way for up to lost_search_timeout_s. Otherwise (end of the
-     line, or never seen) -> mode "lost": the robot stops.
+     turning that way for up to lost_search_timeout_s. If it vanished while
+     centred (a thin line can sit between two sensors), keep driving straight
+     for up to gap_forward_s (mode "gap") - it shows up again on the next
+     sensor. Otherwise (end of the line, or never seen) -> mode "lost": the
+     robot stops.
 
 Speeds are motor duty in percent (0-100), the same numbers as the script.
 LineCommand.left/right are fractions -1.0..1.0, or BRAKE.
@@ -47,12 +50,14 @@ class LineFollowerConfig:
     turn_inner_reverse: float = 0.0     # 0 = inner wheel brakes; > 0 = inner wheel reverses at this duty
     last_side_memory_s: float = 0.25
     lost_search_timeout_s: float = 2.0
+    gap_forward_s: float = 0.3          # line vanished while centred: drive straight this long (0 = off)
     min_dt_s: float = 0.005             # floor for dt so the D term cannot spike
 
     def validate(self):
         if len(self.weights) != 5:
             raise ValueError("weights must have 5 values (S1..S5)")
-        for name in ("kp", "kd", "last_side_memory_s", "lost_search_timeout_s", "turn_inner_reverse"):
+        for name in ("kp", "kd", "last_side_memory_s", "lost_search_timeout_s", "turn_inner_reverse",
+                     "gap_forward_s"):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be >= 0")
         for name in ("base_speed", "max_speed", "min_run", "pivot_below", "pivot_speed", "turn_speed",
@@ -71,7 +76,7 @@ class LineFollowerConfig:
 class LineCommand:
     left: Wheel                        # -1.0..1.0, or BRAKE
     right: Wheel
-    mode: str                          # follow | turn | sharp_turn | search | lost
+    mode: str                          # follow | turn | sharp_turn | search | gap | lost
     position: Optional[float] = None   # error; None when no sensor sees the line
     sensors: Tuple[bool, ...] = field(default_factory=tuple)
 
@@ -93,6 +98,7 @@ class LineFollower:
         self._last_side_time = None
         self._lost_since = None
         self._turn_dir = 0             # committed sharp turn: -1 left, +1 right
+        self._last_seen = None         # when any sensor last saw the line
 
     def resume(self, now):
         """
@@ -138,6 +144,7 @@ class LineFollower:
         if active == 0:
             return self._no_line(now, sensors)
         self._lost_since = None
+        self._last_seen = now
 
         error = sum(w for w, on in zip(cfg.weights, sensors) if on) / active
         if error != 0:
@@ -185,4 +192,7 @@ class LineFollower:
             self._lost_since = None
             self._last_side = 0
             self._turn_dir = 0
+        elif self._last_seen is not None and now - self._last_seen <= cfg.gap_forward_s:
+            # Vanished while centred: a thin line between two sensors. Keep going straight.
+            return self._command(cfg.base_speed, cfg.base_speed, "gap", None, sensors)
         return LineCommand(0.0, 0.0, "lost", None, sensors)

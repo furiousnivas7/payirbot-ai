@@ -83,8 +83,9 @@ class RobotConfig:
     # All five IR sensors on "black" this long -> stop (IDLE). Lifted off the
     # floor, nothing reflects and every sensor reads black, which would
     # otherwise look like "line in the centre, drive on". A cross line is
-    # passed in well under this time. 0 = off.
-    all_black_stop_s: float = 0.25
+    # passed in well under this time; a black start box (all five on black)
+    # is driven off within it too. 0 = off.
+    all_black_stop_s: float = 1.0
     # Print "IR=[..] | Err=.. | L=.. R=.." this often while following (like the
     # old test script), to see what the line follower does. 0 = off.
     line_log_s: float = 0.0

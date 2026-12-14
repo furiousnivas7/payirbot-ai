@@ -173,7 +173,7 @@ Without hardware (Mac or Pi, nothing moves): replace `--hardware gpio` with
 IR sensor check: stop robot.py, then `python src/robot.py --ir-test` shows the
 raw S1..S5 pin values live (nothing moves). If the black line reads 1, start
 the robot with `--ir-black high` (the default `low` means black reads 0).
-If all five sensors read black for more than 0.25 s (the robot was picked up,
+If all five sensors read black for more than 1 s (the robot was picked up,
 so nothing reflects), the robot stops and waits for START.
 
 The webcam is found by itself (the first `/dev/videoN` with N < 10 that gives a
