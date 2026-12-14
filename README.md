@@ -170,6 +170,12 @@ totals. It reads results from wherever robot.py saves them. The older `src/dashb
 Without hardware (Mac or Pi, nothing moves): replace `--hardware gpio` with
 `--hardware mock --simulate`.
 
+The webcam is found by itself (the first `/dev/videoN` with N < 10 that gives a
+picture; robot.py prints which one at start-up). To force one, add `--camera N`.
+Scan pace (slow camera turn, pause before the photo, how long the result stays
+on screen) is `servo_speed_deg_s`, `pause_before_photo_s` and `show_result_s`
+in `RobotConfig` (`src/robot.py`).
+
 Tuning lives in `src/line_follower.py` (speeds, KP/KD, turns),
 `src/plant_trigger.py` (10 cm trigger, hits, re-arm) and `src/robot_hw.py`
 (`LgpioConfig`: PWM, kick-start, motor polarity, IR polarity, servo pulses).

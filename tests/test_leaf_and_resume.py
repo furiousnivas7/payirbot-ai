@@ -119,7 +119,7 @@ class NotAPlantWordingTest(unittest.TestCase):
                                            "rejected_reason": "Camera problem: could not open camera 0"})
         self.assertEqual(level, "warning")
         self.assertIn("could not open camera 0", text)
-        self.assertIn("CAMERA_PROBLEM", view.POP_UP_EVENTS)
+        self.assertNotIn("CAMERA_PROBLEM", view.POP_UP_EVENTS)   # logged only, no pop-up
 
     def test_dashboard_says_not_a_plant(self):
         import robot_status_view as view
@@ -195,7 +195,7 @@ class AutoContinueTest(unittest.TestCase):
         self.r.client_disconnected("c")
         self.hw.ir = CENTRE
         self.run_for(1.0, client="d")           # another dashboard is only watching
-        self.assertEqual(self.r.state, "LINE_LOST")
+        self.assertEqual(self.r.state, "IDLE")  # ready, but it does not drive by itself
         self.assertFalse(self.hw.moving)
 
     def test_not_without_the_dashboard(self):
@@ -212,18 +212,26 @@ class AutoContinueTest(unittest.TestCase):
         self.make(auto_resume_steps=robot.RobotConfig().auto_resume_steps)
         self.assertEqual(self.r.config.auto_resume_steps, 0)
         self.lose_line()
-        self.hw.ir = CENTRE                    # sensors flicker at the end of the track
+        self.hw.ir = (False,) * 5
         self.run_for(0.5)
-        self.assertEqual(self.r.state, "LINE_LOST")
+        self.assertEqual(self.r.state, "LINE_LOST")          # end of the line: stays stopped
+        self.assertEqual(self.r.status(now=self.t)["line"]["mode"], "no line")   # live, not stale
+        self.hw.ir = CENTRE                                  # put back at the start of the track
+        self.run_for(0.5)
+        self.assertEqual(self.r.state, "IDLE")               # "ready, press START" - not moving
         self.assertFalse(self.hw.moving)
-        self.assertTrue(self.r.resume("c", now=self.t).ok)   # START (sent as RESUME) goes again
+        self.assertEqual(self.r.status(now=self.t)["line"]["mode"], "on the line")
+        self.assertTrue(self.r.start("c", now=self.t).ok)
+        self.run_for(0.1)
+        self.assertTrue(self.hw.moving)
 
     def test_can_be_switched_off(self):
         self.make(auto_resume_steps=0)
         self.lose_line()
         self.hw.ir = CENTRE
         self.run_for(0.5)
-        self.assertEqual(self.r.state, "LINE_LOST")
+        self.assertEqual(self.r.state, "IDLE")
+        self.assertFalse(self.hw.moving)
 
     def test_stop_never_restarts_by_itself(self):
         self.make()
@@ -250,6 +258,63 @@ class AutoContinueTest(unittest.TestCase):
         self.assertEqual(self.r.state, "LINE_FOLLOWING")
         self.assertEqual(self.r.last_line.mode, "search")      # turns to find it, no RESUME needed
         self.assertTrue(self.hw.moving)
+
+
+class ScanPaceTest(unittest.TestCase):
+    """Default pace: slow turn, pause, photo, result on screen, slow turn back."""
+
+    def test_default_scan_is_slow_enough_to_follow(self):
+        hw = MockHardware(images=[])
+        hw.ir = CENTRE
+        hw.distances = {"left": 50.0, "right": 50.0}
+        t = [0.0]
+        healthy = lambda image: InspectionResult("Tomato___healthy", 0.95, True, "Tomato - healthy", True, 1)
+        r = robot.Robot(hw, healthy, clock=lambda: t[0], background_jobs=False)
+        r.start("c", now=0.0)
+        hw.distances["right"] = 6.0
+        phases, photo_at, done_at = [], None, None
+        while t[0] < 20 and done_at is None:
+            t[0] = round(t[0] + 0.01, 6)
+            r.note_activity("c", now=t[0])
+            r.step(now=t[0])
+            if r.scan:
+                hw.distances["right"] = 50.0
+                if not phases or phases[-1] != r.scan["phase"]:
+                    phases.append(r.scan["phase"])
+            if photo_at is None and hw.captures:
+                photo_at = t[0]
+            if phases and r.scan is None and r.state == "LINE_FOLLOWING":
+                done_at = t[0]
+        self.assertEqual(phases, ["turning", "holding", "inspecting", "showing", "returning", "centering"])
+        angles = [a for a in hw.servo_history if a is not None]
+        self.assertGreater(len(angles), 20)                   # many small steps, not one jump
+        self.assertEqual(max(angles), 90.0)
+        self.assertEqual(angles[-1], 0.0)
+        self.assertGreaterEqual(photo_at, 2.5)                # 1.5 s turn + settle + 1 s pause
+        self.assertGreaterEqual(done_at - photo_at, 4.5)      # 3 s result + 1.5 s turn back
+        for _ in range(5):                                    # next control steps
+            t[0] = round(t[0] + 0.01, 6)
+            r.note_activity("c", now=t[0])
+            r.step(now=t[0])
+        self.assertTrue(hw.moving)                            # and then it drives on by itself
+
+
+class CameraSearchTest(unittest.TestCase):
+    def test_candidates_skip_the_pi_codec_devices(self):
+        import robot_hw
+        hw = robot_hw.LgpioHardware.__new__(robot_hw.LgpioHardware)
+        hw.config = robot_hw.LgpioConfig()
+        hw.camera_index = None
+        real_glob = robot_hw.glob.glob
+        robot_hw.glob.glob = lambda pattern: ["/dev/video1", "/dev/video10", "/dev/video2", "/dev/video31"]
+        try:
+            self.assertEqual(hw._camera_candidates(), [1, 2])
+            hw.camera_index = 2
+            self.assertEqual(hw._camera_candidates(), [2, 1])
+            hw.config = robot_hw.LgpioConfig(camera_index=5)
+            self.assertEqual(hw._camera_candidates(), [5])
+        finally:
+            robot_hw.glob.glob = real_glob
 
 
 if __name__ == "__main__":

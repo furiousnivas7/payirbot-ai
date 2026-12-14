@@ -15,7 +15,10 @@ STATE_LABELS = {
 
 SCAN_PHASES = {
     "turning": "turning the camera",
+    "holding": "camera steady, photo next",
     "inspecting": "taking the photo and analysing",
+    "showing": "showing the result",
+    "returning": "turning the camera back",
     "centering": "turning the camera back",
 }
 
@@ -74,7 +77,6 @@ def scan_text(scanning):
 POP_UP_EVENTS = {
     "PLANT_INSPECTED": ("🌱", "Plant inspected"),
     "NOT_A_PLANT": ("🚫", "Not a plant"),
-    "CAMERA_PROBLEM": ("📷", "Camera problem"),
     "PLANT_NOT_INSPECTED": ("⚠️", "Plant not inspected"),
 }
 

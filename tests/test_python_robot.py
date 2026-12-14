@@ -206,7 +206,8 @@ class RobotTest(unittest.TestCase):
         self.hw = MockHardware(images=[])
         self.hw.ir = CENTRE
         self.hw.distances = {"left": 50.0, "right": 50.0}
-        cfg = robot.RobotConfig(servo_settle_s=0.5, ultrasonic_interval_s=0.02, **config)
+        fast = {"servo_speed_deg_s": 0.0, "pause_before_photo_s": 0.0, "show_result_s": 0.0}
+        cfg = robot.RobotConfig(servo_settle_s=0.5, ultrasonic_interval_s=0.02, **{**fast, **config})
         self.r = robot.Robot(self.hw, inspect, cfg, clock=lambda: self.t, background_jobs=False)
         self.t = 0.0
         return self.r
@@ -327,8 +328,8 @@ class RobotTest(unittest.TestCase):
         events = [e for e in self.r.events if e["type"] == "CAMERA_PROBLEM"]
         self.assertEqual(len(events), 1)
         self.assertIn("camera unplugged", events[0]["detail"])
-        self.assertTrue(self.r.last_result["rejected_reason"].startswith("Camera problem"))
-        self.assertEqual(self.r.last_result["attempt"], 3)    # retook before giving up
+        self.assertIsNone(self.r.last_result)                 # not shown on the dashboard, only logged
+        self.assertIn("photo 2", [e["detail"] for e in self.r.events if e["type"] == "RETAKE"][-1])
         self.assertIn(0.0, self.hw.servo_history)             # camera back to the centre
         self.assertIsNone(self.hw.servo_angle)
 
@@ -564,7 +565,7 @@ class RobotTest(unittest.TestCase):
             r.step(now=t[0])
             if r.last_line:
                 modes.add(r.last_line.mode)
-        self.assertEqual(r.state, "LINE_FOLLOWING")
+        self.assertIn(r.state, ("LINE_FOLLOWING", "SCANNING_PLANT"))   # never stuck or stopped
         self.assertIn("turn", modes)
         self.assertGreaterEqual(r.scans_done, 3)
 
@@ -576,7 +577,9 @@ class ServerTest(unittest.TestCase):
         self.dir = tempfile.mkdtemp(prefix="pr-", dir="/tmp")
         self.path = os.path.join(self.dir, "robot.sock")
         self.hw = MockHardware(images=[])
-        self.robot = robot.Robot(self.hw, healthy)
+        # Real-time tests: the scan pace (slow turns, pauses) would only make them slow.
+        fast = robot.RobotConfig(servo_speed_deg_s=0.0, pause_before_photo_s=0.0, show_result_s=0.0)
+        self.robot = robot.Robot(self.hw, healthy, fast)
         self.server = robot.RobotServer(self.robot, self.path, max_clients=2, log=lambda *_: None).start()
         self.stop = threading.Event()
         self.loop = threading.Thread(target=robot.run_loop, args=(self.robot, self.stop, lambda *_: None))
